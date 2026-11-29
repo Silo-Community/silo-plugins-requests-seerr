@@ -662,6 +662,7 @@ func TestTestConnectionUsesAuthMe(t *testing.T) {
 
 func TestFulfillMappedUsesExistingSeerrUser(t *testing.T) {
 	var createCalled bool
+	var apiUser string
 	var reqBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -672,6 +673,7 @@ func TestFulfillMappedUsesExistingSeerrUser(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 			w.Write([]byte(`{"id":99}`))
 		case r.URL.Path == "/api/v1/request":
+			apiUser = r.Header.Get("X-API-User")
 			_ = json.NewDecoder(r.Body).Decode(&reqBody)
 			w.WriteHeader(http.StatusCreated)
 			w.Write([]byte(`{"id":55,"status":2,"media":{"status":3,"tmdbId":42}}`))
@@ -691,8 +693,8 @@ func TestFulfillMappedUsesExistingSeerrUser(t *testing.T) {
 	if createCalled {
 		t.Fatalf("must reuse existing user, not create")
 	}
-	if int(reqBody["userId"].(float64)) != 7 {
-		t.Fatalf("request userId = %v, want 7", reqBody["userId"])
+	if apiUser != "7" || reqBody["userId"] != nil {
+		t.Fatalf("want header 7 without body userId, got %q, %v", apiUser, reqBody)
 	}
 	if len(resp.GetTargets()) != 1 || resp.GetTargets()[0].GetStatus() != "queued" {
 		t.Fatalf("targets = %+v", resp.GetTargets())
@@ -784,7 +786,7 @@ func TestFulfillFallsBackToAdminOnResolveFailure(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cfg, _ := structpb.NewStruct(map[string]any{"requester_mode": "mapped"})
+	cfg, _ := structpb.NewStruct(map[string]any{"requester_mode": "mapped", "auto_approve": true})
 	_, err := (&Server{}).Fulfill(context.Background(), &pluginv1.FulfillRequest{
 		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}, RequesterEmail: "bob@example.com"},
 		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p"}},
@@ -792,6 +794,9 @@ func TestFulfillFallsBackToAdminOnResolveFailure(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Fulfill: %v", err)
+	}
+	if reqBody == nil {
+		t.Fatal("expected admin submission")
 	}
 	if _, ok := reqBody["userId"]; ok {
 		t.Fatalf("admin fallback must omit userId, got %v", reqBody["userId"])
