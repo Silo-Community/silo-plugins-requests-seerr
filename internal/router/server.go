@@ -60,32 +60,31 @@ func userPermissions(conn Connection, requestHas4K bool) int {
 	return bits
 }
 
-// resolveRequesterUserID returns the Seerr user id to attribute the request to.
+// resolveRequesterUser resolves the account on this connection's Seerr.
 // mapFailed is true only in mapped mode when no user could be resolved/created
 // (missing email or a lookup/create error); the caller decides whether that means
-// admin fallback (userID 0) or a hard request failure. Resolved once per request
-// against the first connection's Seerr.
-func resolveRequesterUserID(ctx context.Context, client *httpclient.Client, conn Connection, email string, requestHas4K bool) (userID int, mapFailed bool) {
+// admin fallback or a hard request failure.
+func resolveRequesterUser(ctx context.Context, client *httpclient.Client, conn Connection, email string, requestHas4K bool) (*seerr.User, bool) {
 	if !conn.Mapped {
-		return 0, false
+		return nil, false
 	}
 	if strings.TrimSpace(email) == "" {
-		return 0, true
+		return nil, true
 	}
 	user, err := seerr.FindUserByEmail(ctx, client, email)
 	if err != nil {
 		log.Printf("seerr: user lookup failed for %q: %v", email, err)
-		return 0, true
+		return nil, true
 	}
 	if user != nil {
-		return user.ID, false
+		return user, user.ID <= 0
 	}
 	created, err := seerr.CreateUser(ctx, client, email, userPermissions(conn, requestHas4K))
 	if err != nil {
 		log.Printf("seerr: user create failed for %q: %v", email, err)
-		return 0, true
+		return nil, true
 	}
-	return created.ID, false
+	return created, created.ID <= 0
 }
 
 // Fulfill submits one Seerr request per requested quality (is4k from the tier),
@@ -107,22 +106,35 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 		}
 	}
 
-	userID := 0
-	if len(req.GetConnections()) > 0 {
-		first := connectionFromRouter(req.GetConnections()[0])
-		fc := httpclient.New(first.BaseURL, first.APIKey, nil)
-		id, mapFailed := resolveRequesterUserID(ctx, fc, first, d.GetRequesterEmail(), requestHas4K)
-		if mapFailed && first.RequireMappedUser {
+	// User IDs are local to each Seerr instance. Resolve every connection before
+	// submitting, and never fall back to admin when Seerr approval is requested.
+	users := make(map[string]*seerr.User)
+	for _, c := range req.GetConnections() {
+		conn := connectionFromRouter(c)
+		client := httpclient.New(conn.BaseURL, conn.APIKey, nil)
+		user, mapFailed := resolveRequesterUser(ctx, client, conn, d.GetRequesterEmail(), requestHas4K)
+		if mapFailed && (conn.RequireMappedUser || !conn.AutoApprove) {
 			return &pluginv1.FulfillResponse{Message: fmt.Sprintf("could not map requester %q to a Seerr user", d.GetRequesterEmail())}, nil
 		}
-		userID = id
+		users[conn.ID] = user
 	}
 
 	var targets []*pluginv1.FulfillmentTarget
 	for _, c := range req.GetConnections() {
 		conn := connectionFromRouter(c)
 		client := httpclient.New(conn.BaseURL, conn.APIKey, nil)
+		user := users[conn.ID]
+		userID := 0
+		actAsUser := conn.Mapped && !conn.AutoApprove && user != nil
+		if user != nil {
+			userID = user.ID
+		}
 		servers := newServerLister(client)
+		if actAsUser {
+			client = seerr.NewRequesterClient(conn.BaseURL, conn.APIKey, user.ID)
+			// Seerr rejects userId in the body for ordinary users, even their own ID.
+			userID = 0
+		}
 		for _, q := range req.GetQualities() {
 			is4k := q.GetIs4K()
 			if is4k && !conn.Supports4K {
@@ -134,6 +146,13 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 				// a server, and sending elsewhere would hide the mistake.
 				targets = append(targets, &pluginv1.FulfillmentTarget{
 					Quality: q.GetId(), ConnectionId: conn.ID, Status: "failed", Message: err.Error(),
+				})
+				continue
+			}
+			if actAsUser && serverID != nil && user.Permissions&(seerr.PermAdmin|seerr.PermManageRequests|seerr.PermRequestAdvanced) == 0 {
+				targets = append(targets, &pluginv1.FulfillmentTarget{
+					Quality: q.GetId(), ConnectionId: conn.ID, Status: "failed",
+					Message: "mapped Seerr user needs advanced request permission to use the selected server",
 				})
 				continue
 			}
