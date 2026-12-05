@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -40,6 +41,24 @@ func mediaTypeAndID(d *pluginv1.RequestDescriptor) (mediaType string, tmdbID int
 		return "", 0, errors.New("request has no TMDB id; Seerr requires a TMDB id")
 	}
 	return mediaType, tmdbID, nil
+}
+
+// requestedSeasons returns the descriptor's seasons, sorted and without
+// duplicates, for a series; nil (the whole series) otherwise. The manifest
+// declares supports_seasons, so the host may send a series request for only
+// some of its seasons.
+func requestedSeasons(d *pluginv1.RequestDescriptor) []int {
+	if d.GetMediaType() != "series" || len(d.GetSeasons()) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(d.GetSeasons()))
+	for _, n := range d.GetSeasons() {
+		if n >= 0 {
+			out = append(out, int(n))
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // userPermissions builds a created Seerr user's Overseerr permission bitfield:
@@ -98,6 +117,7 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 		// One request-level failure, not N identical per-target failures.
 		return &pluginv1.FulfillResponse{Message: idErr.Error()}, nil
 	}
+	seasons := requestedSeasons(d)
 
 	requestHas4K := false
 	for _, q := range req.GetQualities() {
@@ -137,7 +157,7 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 				})
 				continue
 			}
-			targets = append(targets, s.fulfillOne(ctx, client, conn.ID, q.GetId(), mediaType, tmdbID, is4k, userID, serverID))
+			targets = append(targets, s.fulfillOne(ctx, client, conn.ID, q.GetId(), mediaType, tmdbID, seasons, is4k, userID, serverID))
 		}
 	}
 	if len(targets) == 0 {
@@ -147,12 +167,18 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 }
 
 // fulfillOne submits a single (connection, quality) target.
-// serverID is nil for Seerr's default server for the tier.
-func (s *Server) fulfillOne(ctx context.Context, client *httpclient.Client, connID, quality, mediaType string, tmdbID int, is4k bool, userID int, serverID *int) *pluginv1.FulfillmentTarget {
+// serverID is nil for Seerr's default server for the tier. seasons is nil for
+// a movie or a whole series.
+func (s *Server) fulfillOne(ctx context.Context, client *httpclient.Client, connID, quality, mediaType string, tmdbID int, seasons []int, is4k bool, userID int, serverID *int) *pluginv1.FulfillmentTarget {
 	t := &pluginv1.FulfillmentTarget{Quality: quality, ConnectionId: connID}
 	body := seerr.CreateRequestBody{MediaType: mediaType, MediaID: tmdbID, Is4K: is4k, ServerID: serverID}
 	if mediaType == "tv" {
+		// Seerr adds the listed seasons to a series it already tracks and
+		// leaves the others as they are.
 		body.Seasons = "all"
+		if len(seasons) > 0 {
+			body.Seasons = seasons
+		}
 	}
 	if userID > 0 {
 		body.UserID = userID
@@ -164,14 +190,14 @@ func (s *Server) fulfillOne(ctx context.Context, client *httpclient.Client, conn
 	case err == nil && created.ID > 0:
 		t.Status = "queued"
 		t.ExternalId = itoa(created.ID)
-		t.ExternalStatus = itoa(created.MediaStatus())
+		t.ExternalStatus = itoa(created.MediaStatusForSeasons(seasons))
 	case err == nil:
 		// 2xx but no usable id (empty body): recover the existing request,
 		// the same way the duplicate path does. Never emit a queued target
 		// with a zero external id.
-		recoverExisting(ctx, client, t, mediaType, tmdbID, is4k, false, serverID)
+		recoverExisting(ctx, client, t, mediaType, tmdbID, seasons, is4k, false, serverID)
 	case isStatusError && se.StatusCode == http.StatusConflict:
-		recoverExisting(ctx, client, t, mediaType, tmdbID, is4k, true, serverID)
+		recoverExisting(ctx, client, t, mediaType, tmdbID, seasons, is4k, true, serverID)
 	default:
 		t.Status = "failed"
 		t.Message = err.Error()
@@ -182,12 +208,14 @@ func (s *Server) fulfillOne(ctx context.Context, client *httpclient.Client, conn
 // recoverExisting resolves an existing Seerr request id for the title,
 // used when a create returned no usable id (empty body) or 409
 // duplicate. duplicate selects the wording. On no match the target fails with a
-// clear message rather than queuing with a zero external id.
-func recoverExisting(ctx context.Context, client *httpclient.Client, t *pluginv1.FulfillmentTarget, mediaType string, tmdbID int, is4k, duplicate bool, serverID *int) {
-	if found, ferr := seerr.FindExistingRequest(ctx, client, mediaType, tmdbID, is4k, serverID); ferr == nil && found != nil {
+// clear message rather than queuing with a zero external id. Seerr answers a
+// request for seasons it already has requested with a 2xx and no id, so with
+// seasons the recovered request must cover one of them.
+func recoverExisting(ctx context.Context, client *httpclient.Client, t *pluginv1.FulfillmentTarget, mediaType string, tmdbID int, seasons []int, is4k, duplicate bool, serverID *int) {
+	if found, ferr := seerr.FindExistingRequest(ctx, client, mediaType, tmdbID, is4k, serverID, seasons); ferr == nil && found != nil {
 		t.Status = "queued"
 		t.ExternalId = itoa(found.ID)
-		t.ExternalStatus = itoa(found.MediaStatus())
+		t.ExternalStatus = itoa(found.MediaStatusForSeasons(seasons))
 		if duplicate {
 			t.Message = "already requested in Seerr"
 		} else {
@@ -211,8 +239,10 @@ func itoa(n int) string { return strconv.Itoa(n) }
 // Queued and downloading targets also carry the download progress Seerr last
 // read from its Radarr/Sonarr queue. Targets whose connection is missing, or
 // whose probe errors, are skipped so one unreachable connection does not blank
-// the whole response.
+// the whole response. A request for some seasons of a series follows only
+// those seasons' availability and downloads.
 func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusRequest) (*pluginv1.CheckStatusResponse, error) {
+	seasons := requestedSeasons(req.GetRequest())
 	// Build one Seerr client per connection up front; the target loop reuses it.
 	byID := make(map[string]*httpclient.Client, len(req.GetConnections()))
 	for _, c := range req.GetConnections() {
@@ -245,15 +275,16 @@ func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 			}
 			continue // transient errors: skip, retry next cycle
 		}
-		status := seerr.MapStatus(mr.Status, mr.MediaStatus())
+		mediaStatus := mr.MediaStatusForSeasons(seasons)
+		status := seerr.MapStatus(mr.Status, mediaStatus)
 		st := &pluginv1.TargetStatus{
 			Quality:        tref.GetQuality(),
 			ConnectionId:   tref.GetConnectionId(),
 			Status:         status,
-			ExternalStatus: itoa(mr.MediaStatus()),
+			ExternalStatus: itoa(mediaStatus),
 		}
 		if status == "queued" || status == "downloading" {
-			st.Progress = downloadProgress(seerr.EvaluateProgress(mr.Downloads()))
+			st.Progress = downloadProgress(seerr.EvaluateProgress(mr.DownloadsForSeasons(seasons)))
 		}
 		statuses = append(statuses, st)
 	}

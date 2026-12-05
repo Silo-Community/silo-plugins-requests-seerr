@@ -46,6 +46,7 @@
       "display_name": "Seerr",
       "description": "Fulfill content requests through a Seerr (Overseerr/Jellyseerr) instance.",
       "request_router": {
+        "supports_seasons": true,
         "reports_download_progress": true
       },
       "config_schema": [

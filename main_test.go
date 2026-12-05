@@ -25,10 +25,10 @@ func TestEmbeddedManifestLoads(t *testing.T) {
 	if !rr.GetReportsDownloadProgress() {
 		t.Fatalf("request_router.reports_download_progress: want true")
 	}
-	// Seerr requests are whole-series ("seasons": "all"), so the plugin must
-	// not receive season-only requests.
-	if rr.GetSupportsSeasons() {
-		t.Fatalf("request_router.supports_seasons: want false")
+	// Series requests carry Silo's seasons to Seerr, which adds them to what
+	// it already tracks, so the host may send season-only requests.
+	if !rr.GetSupportsSeasons() {
+		t.Fatalf("request_router.supports_seasons: want true")
 	}
 
 	// The Radarr/Sonarr server picks are dynamic selects (so Silo's route

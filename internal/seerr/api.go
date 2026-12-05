@@ -30,8 +30,9 @@ func GetRequest(ctx context.Context, c *httpclient.Client, id int) (*MediaReques
 // FindExistingRequest looks up the title's requests, regardless of their age.
 // If the detail endpoint fails or has no match, fall back to the recent list.
 // An explicit server ID requires a matching stored selection; a legacy default
-// cannot establish which server the request was sent to.
-func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType string, tmdbID int, is4k bool, serverID *int) (*MediaRequest, error) {
+// cannot establish which server the request was sent to. With seasons, only a
+// request for at least one of them matches.
+func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType string, tmdbID int, is4k bool, serverID *int, seasons []int) (*MediaRequest, error) {
 	var details struct {
 		MediaInfo struct {
 			MediaInfo
@@ -44,7 +45,7 @@ func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType st
 		for i := range details.MediaInfo.Requests {
 			details.MediaInfo.Requests[i].Media = details.MediaInfo.MediaInfo
 		}
-		if found := selectExistingRequest(details.MediaInfo.Requests, mediaType, tmdbID, is4k, serverID); found != nil {
+		if found := selectExistingRequest(details.MediaInfo.Requests, mediaType, tmdbID, is4k, serverID, seasons); found != nil {
 			return found, nil
 		}
 	}
@@ -53,13 +54,13 @@ func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType st
 	if err := c.GetJSON(ctx, "/api/v1/request?take=100&sort=added", &page); err != nil {
 		return nil, err
 	}
-	if found := selectExistingRequest(page.Results, mediaType, tmdbID, is4k, serverID); found != nil {
+	if found := selectExistingRequest(page.Results, mediaType, tmdbID, is4k, serverID, seasons); found != nil {
 		return found, nil
 	}
 	return nil, ErrNotFound
 }
 
-func selectExistingRequest(requests []MediaRequest, mediaType string, tmdbID int, is4k bool, serverID *int) *MediaRequest {
+func selectExistingRequest(requests []MediaRequest, mediaType string, tmdbID int, is4k bool, serverID *int, seasons []int) *MediaRequest {
 	var best *MediaRequest
 	for i := range requests {
 		r := &requests[i]
@@ -67,6 +68,9 @@ func selectExistingRequest(requests []MediaRequest, mediaType string, tmdbID int
 			continue
 		}
 		if serverID != nil && (r.ServerID == nil || *r.ServerID != *serverID) {
+			continue
+		}
+		if !r.CoversAnySeason(seasons) {
 			continue
 		}
 		if best == nil || requestPriority(r.Status) > requestPriority(best.Status) ||
