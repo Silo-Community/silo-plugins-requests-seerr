@@ -295,7 +295,7 @@ func TestFulfillZeroTargetsReturnsMessage(t *testing.T) {
 
 func TestCheckStatusMapsAndSkipsMissingConnection(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// request 5 -> processing (downloading); request 6 -> available (completed)
+		// request 5 -> processing (queued); request 6 -> available (completed)
 		switch r.URL.Path {
 		case "/api/v1/request/5":
 			w.Write([]byte(`{"id":5,"status":2,"media":{"status":3}}`))
@@ -326,7 +326,7 @@ func TestCheckStatusMapsAndSkipsMissingConnection(t *testing.T) {
 	for _, st := range resp.GetStatuses() {
 		got[st.GetQuality()] = st.GetStatus()
 	}
-	if got["1080p"] != "downloading" || got["2160p"] != "completed" {
+	if got["1080p"] != "queued" || got["2160p"] != "completed" {
 		t.Fatalf("status mapping wrong: %+v", got)
 	}
 }
@@ -338,7 +338,7 @@ func TestCheckStatusCarriesDownloadProgress(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v1/request/5": // HD, downloading
 			w.Write([]byte(`{"id":5,"status":2,"is4k":false,"media":{"status":3,"status4k":3,"downloadStatus":[` + hdItem + `],"downloadStatus4k":[` + uhdItem + `]}}`))
-		case "/api/v1/request/6": // 4K, downloading: reads downloadStatus4k
+		case "/api/v1/request/6": // 4K, paused: reads downloadStatus4k
 			w.Write([]byte(`{"id":6,"status":2,"is4k":true,"media":{"status":3,"status4k":3,"downloadStatus":[` + hdItem + `],"downloadStatus4k":[` + uhdItem + `]}}`))
 		case "/api/v1/request/7": // available: a leftover queue item reports nothing
 			w.Write([]byte(`{"id":7,"status":2,"is4k":false,"media":{"status":5,"downloadStatus":[` + hdItem + `]}}`))
@@ -379,8 +379,8 @@ func TestCheckStatusCarriesDownloadProgress(t *testing.T) {
 		t.Fatalf("hd eta: want %v got %v", want, hd.GetEstimatedCompletion().AsTime())
 	}
 
-	if st := byQuality["uhd"]; st.GetStatus() != "downloading" {
-		t.Fatalf("4K status: want downloading, got %q", st.GetStatus())
+	if st := byQuality["uhd"]; st.GetStatus() != "queued" {
+		t.Fatalf("4K status: want queued, got %q", st.GetStatus())
 	}
 	uhd := byQuality["uhd"].GetProgress()
 	if uhd == nil || uhd.GetPhase() != "paused" || uhd.GetBytesTotal() != 4000 || uhd.GetBytesLeft() != 4000 || uhd.GetDownloads() != 1 {
@@ -512,13 +512,8 @@ func TestCheckStatusReadsTheRequestTiersMediaStatus(t *testing.T) {
 	}
 }
 
-// An approved request whose media Seerr has at Processing or Partially
-// Available, with nothing in its tier's download list, is downloading without
-// progress. The host polls a downloading target every minute only once it has
-// reported progress, so this keeps an idle target on the regular cadence. The
-// other tier is Available with a download in its list, to show neither its
-// status nor its list is read instead.
-func TestCheckStatusDownloadingWithEmptyQueueReportsNoProgress(t *testing.T) {
+// Only this tier’s download queue can establish that a transfer is active.
+func TestCheckStatusEmptyQueueRemainsQueued(t *testing.T) {
 	const otherTier = `[{"size":1000,"sizeLeft":250,"status":"downloading","estimatedCompletionTime":"2026-09-28T12:00:00.000Z","downloadId":"other"}]`
 	type tc struct {
 		name        string
@@ -579,8 +574,8 @@ func TestCheckStatusDownloadingWithEmptyQueueReportsNoProgress(t *testing.T) {
 		t.Fatalf("want %d statuses, got %d", len(cases), len(resp.GetStatuses()))
 	}
 	for _, st := range resp.GetStatuses() {
-		if st.GetStatus() != "downloading" {
-			t.Errorf("%s: status want downloading, got %q", st.GetQuality(), st.GetStatus())
+		if st.GetStatus() != "queued" {
+			t.Errorf("%s: status want queued, got %q", st.GetQuality(), st.GetStatus())
 		}
 		if st.GetProgress() != nil {
 			t.Errorf("%s: want no progress, got %+v", st.GetQuality(), st.GetProgress())

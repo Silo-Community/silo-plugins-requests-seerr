@@ -35,3 +35,24 @@ func ListServers(ctx context.Context, c *httpclient.Client, kind string) ([]Serv
 	}
 	return out, nil
 }
+
+// ServerOptions are scoped to one Seerr service. Profile numbers and folder
+// paths may recur on other servers, so a change of destination invalidates them.
+type ServerOptions struct {
+	Server   Server `json:"server"`
+	Profiles []struct {
+		ID   int    `json:"id"`
+		Name string `json:"name"`
+	} `json:"profiles"`
+	RootFolders []struct {
+		Path string `json:"path"`
+	} `json:"rootFolders"`
+}
+
+func LoadServerOptions(ctx context.Context, c *httpclient.Client, kind string, id int) (*ServerOptions, error) {
+	var out ServerOptions
+	if err := c.GetJSON(ctx, fmt.Sprintf("/api/v1/service/%s/%d", kind, id), &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}

@@ -32,6 +32,43 @@ func GetRequest(ctx context.Context, c *httpclient.Client, id int) (*MediaReques
 // An explicit server ID requires a matching stored selection; a legacy default
 // cannot establish which server the request was sent to.
 func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType string, tmdbID int, is4k bool, serverID *int) (*MediaRequest, error) {
+	return findRequest(ctx, c, mediaType, tmdbID, func(requests []MediaRequest) (*MediaRequest, error) {
+		return selectExistingRequest(requests, mediaType, tmdbID, is4k, serverID), nil
+	})
+}
+
+// RecoverRequest is read-only. After a lost response, taking the newest
+// matching record can link an order to somebody else's request.
+func RecoverRequest(ctx context.Context, c *httpclient.Client, order CreateRequestBody) (*MediaRequest, error) {
+	return findRequest(ctx, c, order.MediaType, order.MediaID, func(requests []MediaRequest) (*MediaRequest, error) {
+		var found *MediaRequest
+		for i := range requests {
+			r := &requests[i]
+			if r.ID <= 0 || r.Media.TMDBID != order.MediaID || r.Media.MediaType != order.MediaType || r.Is4K != order.Is4K || r.MediaStatus() == MediaStatusDeleted {
+				continue
+			}
+			if order.UserID > 0 && order.UserID != r.RequestedBy.ID {
+				continue
+			}
+			if r.Status != StatusRequestPending && r.Status != StatusRequestApproved && r.Status != StatusRequestCompleted {
+				continue
+			}
+			if (order.ServerID == nil) != (r.ServerID == nil) || (order.ServerID != nil && *r.ServerID != *order.ServerID) {
+				continue
+			}
+			if order.ProfileID != nil && (r.ProfileID == nil || *r.ProfileID != *order.ProfileID) || order.RootFolder != "" && r.RootFolder != order.RootFolder {
+				continue
+			}
+			if found != nil && found.ID != r.ID {
+				return nil, fmt.Errorf("seerr: multiple matching requests")
+			}
+			found = r
+		}
+		return found, nil
+	})
+}
+
+func findRequest(ctx context.Context, c *httpclient.Client, mediaType string, tmdbID int, match func([]MediaRequest) (*MediaRequest, error)) (*MediaRequest, error) {
 	var details struct {
 		MediaInfo struct {
 			MediaInfo
@@ -44,8 +81,8 @@ func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType st
 		for i := range details.MediaInfo.Requests {
 			details.MediaInfo.Requests[i].Media = details.MediaInfo.MediaInfo
 		}
-		if found := selectExistingRequest(details.MediaInfo.Requests, mediaType, tmdbID, is4k, serverID); found != nil {
-			return found, nil
+		if found, err := match(details.MediaInfo.Requests); found != nil || err != nil {
+			return found, err
 		}
 	}
 
@@ -53,8 +90,8 @@ func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType st
 	if err := c.GetJSON(ctx, "/api/v1/request?take=100&sort=added", &page); err != nil {
 		return nil, err
 	}
-	if found := selectExistingRequest(page.Results, mediaType, tmdbID, is4k, serverID); found != nil {
-		return found, nil
+	if found, err := match(page.Results); found != nil || err != nil {
+		return found, err
 	}
 	return nil, ErrNotFound
 }

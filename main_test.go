@@ -22,6 +22,9 @@ func TestEmbeddedManifestLoads(t *testing.T) {
 		t.Fatalf("capability: want request_router.v1/seerr got %q/%q", caps[0].GetType(), caps[0].GetId())
 	}
 	rr := caps[0].GetRequestRouter()
+	if rr.GetFulfillment().GetRevision() != 1 {
+		t.Fatal("missing fulfillment protocol")
+	}
 	if !rr.GetReportsDownloadProgress() {
 		t.Fatalf("request_router.reports_download_progress: want true")
 	}
