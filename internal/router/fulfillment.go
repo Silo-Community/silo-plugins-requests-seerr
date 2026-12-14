@@ -66,6 +66,12 @@ func seerrMedia(kind string) string {
 }
 
 func (*Server) ValidateDestination(ctx context.Context, req *pb.ValidateDestinationRequest) (*pb.ValidateDestinationResponse, error) {
+	return validateDestination(ctx, req, false)
+}
+
+// Planned settings include the source of the profile so a late rename
+// invalidates a selected profile without reinterpreting a locked preset.
+func validateDestination(ctx context.Context, req *pb.ValidateDestinationRequest, submitting bool) (*pb.ValidateDestinationResponse, error) {
 	c := connectionFromRouter(req.GetConnection())
 	action := req.GetAction()
 	media := seerrMedia(req.GetMediaType())
@@ -85,6 +91,10 @@ func (*Server) ValidateDestination(ctx context.Context, req *pb.ValidateDestinat
 	}
 	f := serverFieldFor(media, uhd)
 	overrides := action.GetOverrides().AsMap()
+	checkProfile := submitting && overrides["selected_profile"] == true
+	if checkProfile {
+		delete(overrides, "selected_profile")
+	}
 	for k, x := range overrides {
 		if k == "profile_id" || k == "root_folder" {
 			continue
@@ -108,6 +118,7 @@ func (*Server) ValidateDestination(ctx context.Context, req *pb.ValidateDestinat
 				continue
 			}
 			overrides[k] = option
+			checkProfile = true
 		case k == "root_folder":
 			overrides[k] = option
 		default:
@@ -165,7 +176,7 @@ func (*Server) ValidateDestination(ctx context.Context, req *pb.ValidateDestinat
 			pid, err := parseServerID(profile)
 			if err == nil && pid != nil && *pid > 0 {
 				for _, p := range opts.Profiles {
-					if p.ID == *pid {
+					if p.ID == *pid && (!checkProfile || selectableProfile(p.Name, uhd)) {
 						settings["profile_id"] = *pid
 						break
 					}
@@ -186,6 +197,9 @@ func (*Server) ValidateDestination(ctx context.Context, req *pb.ValidateDestinat
 				v.FieldErrors["root_folder"] = "Select a folder on this server."
 			}
 		}
+	}
+	if checkProfile {
+		settings["selected_profile"] = true
 	}
 	v.Settings, _ = structpb.NewStruct(settings)
 	return v, nil
@@ -315,7 +329,7 @@ func (s *Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitR
 			response.Results = append(response.Results, failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, "invalid", "Check the planned order."))
 			continue
 		}
-		v, err := s.ValidateDestination(ctx, &pb.ValidateDestinationRequest{Connection: c, MediaType: req.Request.MediaType, Action: &pb.FulfillmentAction{ConnectionId: c.Id, VariantId: j.VariantId, Overrides: j.Settings}})
+		v, err := validateDestination(ctx, &pb.ValidateDestinationRequest{Connection: c, MediaType: req.Request.MediaType, Action: &pb.FulfillmentAction{ConnectionId: c.Id, VariantId: j.VariantId, Overrides: j.Settings}}, true)
 		if err != nil || len(v.GetDiagnostics()) > 0 {
 			response.Results = append(response.Results, failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_RETRYABLE, "server_lookup", "Could not verify the selected server."))
 			continue

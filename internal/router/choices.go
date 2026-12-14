@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 
 	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/seerr"
@@ -36,6 +37,25 @@ func choiceServer(ctx context.Context, l *serverLister, c Connection, media stri
 
 func choiceRevision(f serverField, id int) string {
 	return "1:" + f.Key + ":" + itoa(id)
+}
+
+// Seerr returns names and IDs without quality membership. Exclude only
+// complete, conventional names for the opposite tier. Custom and mixed
+// profiles remain available, and a name is never evidence of delivery.
+var (
+	uhdProfile      = regexp.MustCompile(`(?i)^(4k|uhd|ultra[ _-]?hd|2160p)$`)
+	standardProfile = regexp.MustCompile(`(?i)^(sd|hd|full[ _-]?hd|(hd[ _-]+)?(480|576|720|1080)p|hd[ _-]+720p/1080p)$`)
+)
+
+func selectableProfile(name string, uhd bool) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	if uhd {
+		return !standardProfile.MatchString(name)
+	}
+	return !uhdProfile.MatchString(name)
 }
 
 func describeRequestFields(ctx context.Context, req *pb.DescribeConnectionRequest, c Connection, d *pb.DescribeConnectionResponse) {
@@ -77,7 +97,7 @@ func describeRequestFields(ctx context.Context, req *pb.DescribeConnectionReques
 		pid, _ = parseServerID(p)
 	}
 	for _, p := range opts.Profiles {
-		if p.ID <= 0 || strings.TrimSpace(p.Name) == "" {
+		if p.ID <= 0 || !selectableProfile(p.Name, uhd) {
 			continue
 		}
 		profile.Options = append(profile.Options, &pb.AdminFormOption{Value: itoa(p.ID), Label: strings.TrimSpace(p.Name)})

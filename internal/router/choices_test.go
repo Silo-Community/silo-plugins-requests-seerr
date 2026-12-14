@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,7 +22,14 @@ func TestSeerrChoiceScope(t *testing.T) {
 			fmt.Fprint(w, `[{"id":0,"isDefault":true},{"id":1},{"id":2,"isDefault":true,"is4k":true}]`)
 		case "/api/v1/service/sonarr/0", "/api/v1/service/sonarr/1", "/api/v1/service/sonarr/2":
 			id := r.URL.Path[len(r.URL.Path)-1:]
-			fmt.Fprintf(w, `{"server":{"id":%s,"is4k":%t,"activeProfileId":2,"activeDirectory":"/tv/%s"},"profiles":[{"id":2,"name":"Balanced"},{"id":3,"name":"HD"}],"rootFolders":[{"path":"/tv/%s"}]}`, id, id == "2", id, id)
+			_, _ = fmt.Fprintf(w, `{"server":{"id":%s,"is4k":%t,"activeProfileId":2,"activeDirectory":"/tv/%s"},
+                "profiles":[
+                    {"id":2,"name":"Balanced"}, {"id":3,"name":"HD"}, {"id":4,"name":" Ultra-HD "},
+                    {"id":5,"name":"HD - 720p/1080p"}, {"id":6,"name":"4K"}, {"id":7,"name":"uHd"},
+                    {"id":8,"name":"2160p"}, {"id":9,"name":"HD-1080p"}, {"id":10,"name":"SD"},
+                    {"id":11,"name":"Any"}, {"id":12,"name":"HD + UHD"}, {"id":13,"name":"4Kids"},
+                    {"id":14,"name":"HD-720p"}
+                ],"rootFolders":[{"path":"/tv/%s"}]}`, id, id == "2", id, id)
 		default:
 			t.Errorf("unexpected probe %s", r.URL.Path)
 		}
@@ -57,6 +65,19 @@ func TestSeerrChoiceScope(t *testing.T) {
 					t.Fatalf("invalid field %v", f)
 				}
 				defaults[f.Key] = f.DefaultValue.GetStringValue()
+				if f.Key == "profile_id" {
+					want := []string{"Balanced", "HD", "HD - 720p/1080p", "HD-1080p", "SD", "Any", "HD + UHD", "4Kids", "HD-720p"}
+					if tc.variant == "uhd" {
+						want = []string{"Balanced", "Ultra-HD", "4K", "uHd", "2160p", "Any", "HD + UHD", "4Kids"}
+					}
+					var got []string
+					for _, opt := range f.Options {
+						got = append(got, opt.Label)
+					}
+					if !slices.Equal(got, want) {
+						t.Fatalf("%s profiles %q, want %q", tc.variant, got, want)
+					}
+				}
 			}
 			if defaults["root_folder"] != tc.root || defaults["profile_id"] != tc.profile {
 				t.Fatalf("%s defaults %v", tc.variant, defaults)
@@ -66,7 +87,7 @@ func TestSeerrChoiceScope(t *testing.T) {
 }
 
 func TestSeerrChoiceSubmission(t *testing.T) {
-	var moved atomic.Bool
+	var moved, renamed atomic.Bool
 	var writes atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -74,7 +95,11 @@ func TestSeerrChoiceSubmission(t *testing.T) {
 			fmt.Fprintf(w, `[{"id":0,"isDefault":%t},{"id":1,"isDefault":%t}]`, !moved.Load(), moved.Load())
 		case "/api/v1/service/radarr/0", "/api/v1/service/radarr/1":
 			id := r.URL.Path[len(r.URL.Path)-1:]
-			fmt.Fprintf(w, `{"server":{"id":%s,"activeProfileId":2,"activeDirectory":"/movies"},"profiles":[{"id":2,"name":"Balanced"},{"id":3,"name":"HD"}],"rootFolders":[{"path":"/movies"},{"path":"/family"}]}`, id)
+			name := "HD"
+			if renamed.Load() {
+				name = "Ultra-HD"
+			}
+			_, _ = fmt.Fprintf(w, `{"server":{"id":%s,"activeProfileId":2,"activeDirectory":"/movies"},"profiles":[{"id":2,"name":"Balanced"},{"id":3,"name":%q},{"id":4,"name":"Ultra-HD"}],"rootFolders":[{"path":"/movies"},{"path":"/family"}]}`, id, name)
 		case "/api/v1/request":
 			writes.Add(1)
 			var body map[string]any
@@ -96,7 +121,7 @@ func TestSeerrChoiceSubmission(t *testing.T) {
 		t.Fatal(d, err)
 	}
 	a.DescriptionRevision = d.Revision
-	for _, bad := range []map[string]any{{"root_folder": "/missing"}, {"profile_id": "9"}, {"profile_id": 3}, {"radarr_server_id": "1"}} {
+	for _, bad := range []map[string]any{{"root_folder": "/missing"}, {"profile_id": "9"}, {"profile_id": "4"}, {"profile_id": 3}, {"radarr_server_id": "1"}} {
 		a.Choices, _ = structpb.NewStruct(bad)
 		if p, err := s.Plan(t.Context(), req); err != nil || len(p.GetJobs()) != 0 || len(p.GetOmissions()) != 1 {
 			t.Fatalf("invalid choice accepted %v: %v", p, err)
@@ -112,6 +137,11 @@ func TestSeerrChoiceSubmission(t *testing.T) {
 		t.Fatalf("retargeted an existing selection %v: %v", changed, err)
 	}
 	sub := &pb.SubmitRequest{Request: req.Request, Connections: req.Connections, Operations: []*pb.FulfillmentOperation{{TargetId: "t1", OperationKey: "o1", Job: p.Jobs[0]}}}
+	renamed.Store(true)
+	if stale, err := s.Submit(t.Context(), sub); err != nil || stale.Results[0].Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED || writes.Load() != 0 {
+		t.Fatalf("sent renamed profile %v: %v", stale, err)
+	}
+	renamed.Store(false)
 	out, err := s.Submit(t.Context(), sub)
 	if err != nil || out.Results[0].ExternalId != "91" || writes.Load() != 1 {
 		t.Fatalf("submit %v: %v", out, err)

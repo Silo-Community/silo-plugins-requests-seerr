@@ -123,7 +123,8 @@ func TestPlanAndRevalidateServerPreset(t *testing.T) {
 				fmt.Fprint(w, `{"server":{"id":0},"profiles":[],"rootFolders":[]}`)
 				return
 			}
-			fmt.Fprint(w, `{"server":{"id":0},"profiles":[{"id":3,"name":"Cinema"}],"rootFolders":[{"path":"/films"}]}`)
+			// Administrators may deliberately pin a profile with a custom name.
+			_, _ = fmt.Fprint(w, `{"server":{"id":0},"profiles":[{"id":3,"name":"Ultra-HD"}],"rootFolders":[{"path":"/films"}]}`)
 		case "/api/v1/request":
 			var b map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&b)
