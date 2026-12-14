@@ -17,10 +17,16 @@ func (*Server) DescribeConnection(ctx context.Context, req *pb.DescribeConnectio
 	if c.Supports4K {
 		d.Variants = append(d.Variants, &pb.FulfillmentVariant{Id: "uhd", Label: "4K", Is_4K: true})
 	}
+	media := seerrMedia(req.GetMediaType())
+	var fields []serverField
 	for _, f := range serverFields {
+		if media != "" && f.Kind != serverFieldFor(media, f.Is4K).Kind {
+			continue
+		}
 		if f.Is4K && !c.Supports4K {
 			continue
 		}
+		fields = append(fields, f)
 		label := kindLabel(f.Kind)
 		if f.Is4K {
 			label += " 4K"
@@ -31,7 +37,7 @@ func (*Server) DescribeConnection(ctx context.Context, req *pb.DescribeConnectio
 		ctx, cancel := serverLookupContext(ctx)
 		defer cancel()
 		l := newServerLister(httpclient.New(c.BaseURL, c.APIKey, nil))
-		options := serverOptions(ctx, l)
+		options := serverOptionsForFields(ctx, l, fields)
 		for _, f := range d.RouteFields {
 			opts := options[f.Key]
 			if opts == nil {

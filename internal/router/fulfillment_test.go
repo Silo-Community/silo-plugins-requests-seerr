@@ -304,3 +304,29 @@ func TestMappedOrderRejectsMissingSeerrUserID(t *testing.T) {
 		t.Fatal(sub, err, orders.Load())
 	}
 }
+
+func TestDescriptionScopesServerFieldsByMedia(t *testing.T) {
+	for _, tc := range []struct{ media, want string }{
+		{"movie", "radarr_server_id,radarr_4k_server_id,profile_id,root_folder"},
+		{"series", "sonarr_server_id,sonarr_4k_server_id,profile_id,root_folder"},
+		{"", "radarr_server_id,radarr_4k_server_id,sonarr_server_id,sonarr_4k_server_id,profile_id,root_folder"},
+	} {
+		backend := &multiServerSeerr{}
+		srv := httptest.NewServer(backend.handler())
+		desc, err := New().DescribeConnection(t.Context(), &pb.DescribeConnectionRequest{Connection: conn(t, "first", srv.URL, true), MediaType: tc.media, Probe: true})
+		srv.Close()
+		if (tc.media != "movie") != (backend.listCalls["sonarr"] == 1) || (tc.media != "series") != (backend.listCalls["radarr"] == 1) {
+			t.Errorf("media %q looked up %v", tc.media, backend.listCalls)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keys []string
+		for _, field := range desc.RouteFields {
+			keys = append(keys, field.Key)
+		}
+		if got := strings.Join(keys, ","); got != tc.want {
+			t.Errorf("media %q got %s, want %s", tc.media, got, tc.want)
+		}
+	}
+}
