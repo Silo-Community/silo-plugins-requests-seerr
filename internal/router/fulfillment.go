@@ -69,8 +69,10 @@ func (*Server) ValidateDestination(ctx context.Context, req *pb.ValidateDestinat
 	return validateDestination(ctx, req, false)
 }
 
-// Planned settings include the source of the profile so a late rename
-// invalidates a selected profile without reinterpreting a locked preset.
+// A late rename can invalidate a selected profile without invalidating
+// a locked preset. This job setting is private to the plugin.
+const selectedProfileKey = "selected_profile"
+
 func validateDestination(ctx context.Context, req *pb.ValidateDestinationRequest, submitting bool) (*pb.ValidateDestinationResponse, error) {
 	c := connectionFromRouter(req.GetConnection())
 	action := req.GetAction()
@@ -91,9 +93,9 @@ func validateDestination(ctx context.Context, req *pb.ValidateDestinationRequest
 	}
 	f := serverFieldFor(media, uhd)
 	overrides := action.GetOverrides().AsMap()
-	checkProfile := submitting && overrides["selected_profile"] == true
+	checkProfile := submitting && overrides[selectedProfileKey] == true
 	if checkProfile {
-		delete(overrides, "selected_profile")
+		delete(overrides, selectedProfileKey)
 	}
 	for k, x := range overrides {
 		if k == "profile_id" || k == "root_folder" {
@@ -199,7 +201,7 @@ func validateDestination(ctx context.Context, req *pb.ValidateDestinationRequest
 		}
 	}
 	if checkProfile {
-		settings["selected_profile"] = true
+		settings[selectedProfileKey] = true
 	}
 	v.Settings, _ = structpb.NewStruct(settings)
 	return v, nil
@@ -335,7 +337,11 @@ func (s *Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitR
 			continue
 		}
 		if len(v.GetFieldErrors()) > 0 {
-			response.Results = append(response.Results, failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, "destination", "The selected server is no longer available."))
+			code, message := "destination", "The selected server is no longer available."
+			if v.FieldErrors["profile_id"] != "" || v.FieldErrors["root_folder"] != "" {
+				code, message = "choices", "The selected quality profile or library folder is no longer available."
+			}
+			response.Results = append(response.Results, failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, code, message))
 			continue
 		}
 		conn := connectionFromRouter(c)

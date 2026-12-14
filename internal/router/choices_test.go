@@ -28,7 +28,12 @@ func TestSeerrChoiceScope(t *testing.T) {
                     {"id":5,"name":"HD - 720p/1080p"}, {"id":6,"name":"4K"}, {"id":7,"name":"uHd"},
                     {"id":8,"name":"2160p"}, {"id":9,"name":"HD-1080p"}, {"id":10,"name":"SD"},
                     {"id":11,"name":"Any"}, {"id":12,"name":"HD + UHD"}, {"id":13,"name":"4Kids"},
-                    {"id":14,"name":"HD-720p"}
+                    {"id":14,"name":"HD-720p"}, {"id":15,"name":"UHD-2160p"}, {"id":16,"name":"4K UHD"},
+                    {"id":17,"name":"Ultra-HD 4K"}, {"id":18,"name":"WEB-2160p"},
+                    {"id":19,"name":"Remux-2160p"}, {"id":20,"name":"UHD Bluray + WEB"},
+                    {"id":21,"name":"WEB-1080p"}, {"id":22,"name":"Remux-1080p"},
+                    {"id":23,"name":"HD Bluray + WEB"}, {"id":24,"name":"4K Family"},
+                    {"id":25,"name":"1080p/2160p"}, {"id":26,"name":"Ultra HD + HD"}
                 ],"rootFolders":[{"path":"/tv/%s"}]}`, id, id == "2", id, id)
 		default:
 			t.Errorf("unexpected probe %s", r.URL.Path)
@@ -66,9 +71,11 @@ func TestSeerrChoiceScope(t *testing.T) {
 				}
 				defaults[f.Key] = f.DefaultValue.GetStringValue()
 				if f.Key == "profile_id" {
-					want := []string{"Balanced", "HD", "HD - 720p/1080p", "HD-1080p", "SD", "Any", "HD + UHD", "4Kids", "HD-720p"}
+					want := []string{"Balanced", "HD", "HD - 720p/1080p", "HD-1080p", "SD", "Any", "HD + UHD", "4Kids", "HD-720p",
+						"WEB-1080p", "Remux-1080p", "HD Bluray + WEB", "4K Family", "1080p/2160p", "Ultra HD + HD"}
 					if tc.variant == "uhd" {
-						want = []string{"Balanced", "Ultra-HD", "4K", "uHd", "2160p", "Any", "HD + UHD", "4Kids"}
+						want = []string{"Balanced", "Ultra-HD", "4K", "uHd", "2160p", "Any", "HD + UHD", "4Kids",
+							"UHD-2160p", "4K UHD", "Ultra-HD 4K", "WEB-2160p", "Remux-2160p", "UHD Bluray + WEB", "4K Family", "1080p/2160p", "Ultra HD + HD"}
 					}
 					var got []string
 					for _, opt := range f.Options {
@@ -138,7 +145,7 @@ func TestSeerrChoiceSubmission(t *testing.T) {
 	}
 	sub := &pb.SubmitRequest{Request: req.Request, Connections: req.Connections, Operations: []*pb.FulfillmentOperation{{TargetId: "t1", OperationKey: "o1", Job: p.Jobs[0]}}}
 	renamed.Store(true)
-	if stale, err := s.Submit(t.Context(), sub); err != nil || stale.Results[0].Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED || writes.Load() != 0 {
+	if stale, err := s.Submit(t.Context(), sub); err != nil || stale.Results[0].Outcome != pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED || stale.Results[0].GetDiagnostic().GetCode() != "choices" || writes.Load() != 0 {
 		t.Fatalf("sent renamed profile %v: %v", stale, err)
 	}
 	renamed.Store(false)

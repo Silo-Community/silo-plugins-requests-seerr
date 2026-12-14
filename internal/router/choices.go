@@ -3,8 +3,8 @@ package router
 import (
 	"context"
 	"errors"
-	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/seerr"
 	pb "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -42,20 +42,35 @@ func choiceRevision(f serverField, id int) string {
 // Seerr returns names and IDs without quality membership. Exclude only
 // complete, conventional names for the opposite tier. Custom and mixed
 // profiles remain available, and a name is never evidence of delivery.
-var (
-	uhdProfile      = regexp.MustCompile(`(?i)^(4k|uhd|ultra[ _-]?hd|2160p)$`)
-	standardProfile = regexp.MustCompile(`(?i)^(sd|hd|full[ _-]?hd|(hd[ _-]+)?(480|576|720|1080)p|hd[ _-]+720p/1080p)$`)
-)
-
 func selectableProfile(name string, uhd bool) bool {
-	name = strings.TrimSpace(name)
-	if name == "" {
+	if strings.TrimSpace(name) == "" {
 		return false
 	}
-	if uhd {
-		return !standardProfile.MatchString(name)
+	words := strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("-_+/", r)
+	})
+	var high, standard bool
+	for i := 0; i < len(words); i++ {
+		word := words[i]
+		if (word == "ultra" || word == "full") && i+1 < len(words) && words[i+1] == "hd" {
+			word += "hd"
+			i++
+		}
+		switch word {
+		case "4k", "uhd", "ultrahd", "2160p":
+			high = true
+		case "sd", "hd", "fullhd", "480p", "576p", "720p", "1080p":
+			standard = true
+		case "bluray", "remux", "web":
+			// Source names alone don't identify a tier.
+		default:
+			return true
+		}
 	}
-	return !uhdProfile.MatchString(name)
+	if uhd {
+		return high || !standard
+	}
+	return standard || !high
 }
 
 func describeRequestFields(ctx context.Context, req *pb.DescribeConnectionRequest, c Connection, d *pb.DescribeConnectionResponse) {
