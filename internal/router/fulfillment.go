@@ -3,12 +3,13 @@ package router
 import (
 	"context"
 	"errors"
+	"slices"
+	"strconv"
+
 	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/seerr"
 	pb "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 	"google.golang.org/protobuf/types/known/structpb"
-	"slices"
-	"strconv"
 )
 
 func (*Server) DescribeConnection(ctx context.Context, req *pb.DescribeConnectionRequest) (*pb.DescribeConnectionResponse, error) {
@@ -50,6 +51,7 @@ func (*Server) DescribeConnection(ctx context.Context, req *pb.DescribeConnectio
 		}
 	}
 	d.RouteFields = append(d.RouteFields, &pb.AdminFormField{Key: "profile_id", Label: "Quality profile", Control: pb.AdminFormControl_ADMIN_FORM_CONTROL_NUMBER}, &pb.AdminFormField{Key: "root_folder", Label: "Root folder", Control: pb.AdminFormControl_ADMIN_FORM_CONTROL_TEXT})
+	describeRequestFields(ctx, req, c, d)
 	return d, nil
 }
 
@@ -93,13 +95,44 @@ func (*Server) ValidateDestination(ctx context.Context, req *pb.ValidateDestinat
 		}
 		c.Servers[k] = x
 	}
-	if len(action.GetChoices().GetFields()) > 0 {
-		v.FieldErrors["choices"] = "Requester choices are not enabled."
+	choices := action.GetChoices().AsMap()
+	for k, value := range choices {
+		option, ok := value.(string)
+		switch {
+		case !ok || option == "":
+			v.FieldErrors[k] = "Choose a current value on this server."
+		case k == "profile_id":
+			id, err := parseServerID(option)
+			if err != nil || id == nil || *id <= 0 || itoa(*id) != option {
+				v.FieldErrors[k] = "Choose a valid profile."
+				continue
+			}
+			overrides[k] = option
+		case k == "root_folder":
+			overrides[k] = option
+		default:
+			v.FieldErrors[k] = "This setting cannot be selected."
+		}
+	}
+	if len(v.FieldErrors) > 0 {
+		return v, nil
 	}
 	ctx, cancel := serverLookupContext(ctx)
 	defer cancel()
 	l := newServerLister(httpclient.New(c.BaseURL, c.APIKey, nil))
-	id, err := resolveServer(ctx, l, c, media, uhd)
+	var id *int
+	var err error
+	if len(choices) > 0 {
+		var selected int
+		selected, err = choiceServer(ctx, l, c, media, uhd)
+		if err == nil && action.DescriptionRevision != choiceRevision(f, selected) {
+			v.FieldErrors[f.Key] = "The server changed. Choose the options again."
+			return v, nil
+		}
+		id = &selected
+	} else {
+		id, err = resolveServer(ctx, l, c, media, uhd)
+	}
 	if err != nil {
 		if l.errs[f.Kind] != nil {
 			v.Diagnostics = append(v.Diagnostics, &pb.FulfillmentDiagnostic{Code: "server_lookup", Field: f.Key, Message: "Could not verify the selected server.", Retryable: true})

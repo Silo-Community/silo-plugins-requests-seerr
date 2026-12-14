@@ -39,7 +39,11 @@ func ListServers(ctx context.Context, c *httpclient.Client, kind string) ([]Serv
 // ServerOptions are scoped to one Seerr service. Profile numbers and folder
 // paths may recur on other servers, so a change of destination invalidates them.
 type ServerOptions struct {
-	Server   Server `json:"server"`
+	Server struct {
+		Server
+		ActiveProfileID int    `json:"activeProfileId"`
+		ActiveDirectory string `json:"activeDirectory"`
+	} `json:"server"`
 	Profiles []struct {
 		ID   int    `json:"id"`
 		Name string `json:"name"`
