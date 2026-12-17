@@ -40,6 +40,15 @@ func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType st
 // RecoverRequest is read-only. After a lost response, taking the newest
 // matching record can link an order to somebody else's request.
 func RecoverRequest(ctx context.Context, c *httpclient.Client, order CreateRequestBody) (*MediaRequest, error) {
+	// A POST without a user override belongs to the API-key owner.
+	// Unknown ownership must never match an arbitrary user's order.
+	if order.UserID == 0 {
+		id, err := authenticatedUserID(ctx, c)
+		if err != nil {
+			return nil, err
+		}
+		order.UserID = id
+	}
 	return findRequest(ctx, c, order.MediaType, order.MediaID, func(requests []MediaRequest) (*MediaRequest, error) {
 		var found *MediaRequest
 		for i := range requests {
@@ -47,7 +56,7 @@ func RecoverRequest(ctx context.Context, c *httpclient.Client, order CreateReque
 			if r.ID <= 0 || r.Media.TMDBID != order.MediaID || r.Media.MediaType != order.MediaType || r.Is4K != order.Is4K || r.MediaStatus() == MediaStatusDeleted {
 				continue
 			}
-			if order.UserID > 0 && order.UserID != r.RequestedBy.ID {
+			if order.UserID != r.RequestedBy.ID {
 				continue
 			}
 			if r.Status != StatusRequestPending && r.Status != StatusRequestApproved && r.Status != StatusRequestCompleted {
@@ -132,12 +141,12 @@ func requestPriority(status int) int {
 // confirming it returns a real user (a 200 from a login wall / proxy with a
 // non-user body must NOT pass).
 func Me(ctx context.Context, c *httpclient.Client) error {
-	_, err := AuthenticatedUserID(ctx, c)
+	_, err := authenticatedUserID(ctx, c)
 	return err
 }
 
-// AuthenticatedUserID identifies the API-key owner for requests sent without a user override.
-func AuthenticatedUserID(ctx context.Context, c *httpclient.Client) (int, error) {
+// authenticatedUserID identifies the API-key owner for requests sent without a user override.
+func authenticatedUserID(ctx context.Context, c *httpclient.Client) (int, error) {
 	var me struct {
 		ID int `json:"id"`
 	}

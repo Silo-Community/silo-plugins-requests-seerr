@@ -134,13 +134,17 @@ func TestRecoverRequestRequiresSingleActiveMatch(t *testing.T) {
 		name, requests string
 		want           int
 	}{
-		{"failed", `[{"id":1,"status":4}]`, 0},
-		{"ambiguous", `[{"id":1,"status":2},{"id":2,"status":1}]`, 0},
-		{"approved", `[{"id":1,"status":4},{"id":2,"status":2}]`, 2},
-		{"wrong destination", `[{"id":3,"status":2,"serverId":1}]`, 0},
+		{"failed", `[{"id":1,"requestedBy":{"id":7},"status":4}]`, 0},
+		{"ambiguous", `[{"id":1,"requestedBy":{"id":7},"status":2},{"id":2,"requestedBy":{"id":7},"status":1}]`, 0},
+		{"approved", `[{"id":1,"requestedBy":{"id":7},"status":4},{"id":2,"requestedBy":{"id":7},"status":2}]`, 2},
+		{"wrong destination", `[{"id":3,"requestedBy":{"id":7},"status":2,"serverId":1}]`, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/auth/me" {
+					_, _ = fmt.Fprint(w, `{"id":7}`)
+					return
+				}
 				if r.URL.Path == "/api/v1/movie/42" {
 					fmt.Fprintf(w, `{"mediaInfo":{"tmdbId":42,"mediaType":"movie","requests":%s}}`, tc.requests)
 					return

@@ -361,25 +361,18 @@ func (s *Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitR
 			continue
 		}
 		body.UserID = user
-		response.Results = append(response.Results, submitOrder(ctx, client, op, body, conn.Mapped && user == 0))
+		response.Results = append(response.Results, submitOrder(ctx, client, op, body))
 	}
 	return response, nil
 }
 
-func submitOrder(ctx context.Context, client *httpclient.Client, op *pb.FulfillmentOperation, body seerr.CreateRequestBody, adminFallback bool) *pb.FulfillmentResult {
+func submitOrder(ctx context.Context, client *httpclient.Client, op *pb.FulfillmentOperation, body seerr.CreateRequestBody) *pb.FulfillmentResult {
 	mr, err := seerr.CreateRequest(ctx, client, body)
 	if err == nil && mr.ID > 0 {
 		return observed(op, mr)
 	}
 	if se, ok := errors.AsType[*httpclient.StatusError](err); ok && se.StatusCode >= 400 && se.StatusCode < 500 && se.StatusCode != 409 && se.StatusCode != 408 {
 		return failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, "rejected", "Seerr rejected the order.")
-	}
-	if adminFallback {
-		// The POST omits the user override. Only recover the API-key owner's request.
-		body.UserID, err = seerr.AuthenticatedUserID(ctx, client)
-		if err != nil {
-			return failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_UNCERTAIN, "uncertain", "Could not confirm acceptance in Seerr.")
-		}
 	}
 	if mr, err = seerr.RecoverRequest(ctx, client, body); err == nil {
 		return observed(op, mr)
@@ -403,12 +396,7 @@ func (*Server) GetStatus(ctx context.Context, req *pb.GetStatusRequest) (*pb.Get
 				email := req.GetRequest().GetRequesterEmail()
 				// An absent email forces admin fallback at submission. A missing
 				// mapping today cannot prove which account submitted the order.
-				if strings.TrimSpace(email) == "" && !conn.RequireMappedUser {
-					body.UserID, err = seerr.AuthenticatedUserID(ctx, client)
-					if err != nil {
-						continue
-					}
-				} else {
+				if strings.TrimSpace(email) != "" || conn.RequireMappedUser {
 					u, e := seerr.FindUserByEmail(ctx, client, email)
 					if e != nil || u == nil || u.ID <= 0 {
 						continue

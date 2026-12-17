@@ -246,11 +246,18 @@ func TestLostSubmitReconcilesWithoutAnotherPost(t *testing.T) {
 func checkLostSubmit(t *testing.T, mode string) {
 	t.Helper()
 	var posts atomic.Int32
-	var recovered atomic.Bool
+	var recovered, knownID atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			posts.Add(1)
 			http.Error(w, "unknown", http.StatusBadGateway)
+			return
+		}
+		if knownID.Load() {
+			if r.URL.Path != "/api/v1/request/18" {
+				t.Errorf("unexpected lookup for known order: %s", r.URL.Path)
+			}
+			_, _ = fmt.Fprint(w, `{"id":18,"status":2,"media":{"tmdbId":42,"mediaType":"movie"}}`)
 			return
 		}
 		if r.URL.Path == "/api/v1/auth/me" {
@@ -261,7 +268,7 @@ func checkLostSubmit(t *testing.T, mode string) {
 			_, _ = fmt.Fprint(w, `{"mediaInfo":{"tmdbId":42,"mediaType":"movie","requests":[{"id":18,"status":2,"requestedBy":{"id":7}}]}}`)
 			return
 		}
-		if r.URL.Path == "/api/v1/movie/42" && mode == "mapped" {
+		if r.URL.Path == "/api/v1/movie/42" {
 			_, _ = fmt.Fprint(w, `{"mediaInfo":{"tmdbId":42,"mediaType":"movie","requests":[{"id":17,"status":2,"requestedBy":{"id":8}}]}}`)
 			return
 		}
@@ -286,6 +293,12 @@ func checkLostSubmit(t *testing.T, mode string) {
 		t.Fatal(st, err)
 	}
 	recovered.Store(true)
+	st, err = New().GetStatus(t.Context(), check)
+	if err != nil || len(st.GetResults()) != 1 || st.Results[0].ExternalId != "18" || posts.Load() != 1 {
+		t.Fatal(st, err, posts.Load())
+	}
+	knownID.Store(true)
+	ops[0].ExternalId = "18"
 	st, err = New().GetStatus(t.Context(), check)
 	if err != nil || len(st.GetResults()) != 1 || st.Results[0].ExternalId != "18" || posts.Load() != 1 {
 		t.Fatal(st, err, posts.Load())
