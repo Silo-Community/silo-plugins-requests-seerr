@@ -29,8 +29,10 @@ invalid key.
   `is4k:true` (skipped when `supports_4k` is off).
 - `series` → Seerr `mediaType: "tv"` with `seasons: "all"`; movies use
   `mediaType: "movie"`. Media is identified by **TMDB id**.
-- A duplicate (HTTP 409) is treated as already-queued; the plugin recovers the
-  existing Seerr request id so Silo can track it.
+- The legacy router looks up the existing request after a duplicate (HTTP 409).
+  Planned orders reuse a duplicate only when the plugin can verify a single
+  matching request for the same owner. Otherwise, Silo receives a rejection
+  and leaves the existing order alone.
 - Each target follows its own tier of the Seerr media: HD reads `status`, 4K
   reads `status4k`. A 4K target keeps downloading after the HD copy is
   available.
