@@ -371,11 +371,20 @@ func submitOrder(ctx context.Context, client *httpclient.Client, op *pb.Fulfillm
 	if err == nil && mr.ID > 0 {
 		return observed(op, mr)
 	}
-	if se, ok := errors.AsType[*httpclient.StatusError](err); ok && se.StatusCode >= 400 && se.StatusCode < 500 && se.StatusCode != 409 && se.StatusCode != 408 {
-		return failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, "rejected", "Seerr rejected the order.")
+	// Seerr returns NoSeasonsAvailableError as a message-only 202. The
+	// SDK decodes all 2xx replies alike, so require Seerr's exact TV message.
+	duplicate := err == nil && body.MediaType == "tv" && mr.Message == "No seasons available to request"
+	if se, ok := errors.AsType[*httpclient.StatusError](err); ok {
+		duplicate = se.StatusCode == 409
+		if se.StatusCode >= 400 && se.StatusCode < 500 && !duplicate && se.StatusCode != 408 {
+			return failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, "rejected", "Seerr rejected the order.")
+		}
 	}
 	if mr, err = seerr.RecoverRequest(ctx, client, body); err == nil {
 		return observed(op, mr)
+	}
+	if duplicate {
+		return failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, "duplicate", "Already requested in Seerr.")
 	}
 	return failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_UNCERTAIN, "uncertain", "Could not confirm acceptance in Seerr.")
 }

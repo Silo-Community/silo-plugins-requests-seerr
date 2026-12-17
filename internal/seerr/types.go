@@ -58,6 +58,7 @@ type DownloadItem struct {
 
 // MediaRequest is the Seerr request object returned by create/get/list.
 type MediaRequest struct {
+	Message     string `json:"message"` // Seerr can reply to a TV request with only a message.
 	RequestedBy struct {
 		ID int `json:"id"`
 	} `json:"requestedBy"`

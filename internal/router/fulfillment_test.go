@@ -414,3 +414,64 @@ func TestMappedRecoveryRequiresOneConfirmedOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestDuplicateSubmissionRequiresOwnedOrder(t *testing.T) {
+	const (
+		rejected  = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED
+		accepted  = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ACCEPTED
+		uncertain = pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_UNCERTAIN
+	)
+	for _, tc := range []struct {
+		name, media string
+		status      int
+		reply       string
+		owner       int
+		want        pb.FulfillmentOutcome
+	}{
+		{"other movie requester", "movie", 409, `{"message":"Request for this media already exists."}`, 8, rejected},
+		{"same movie requester", "movie", 409, `{}`, 7, accepted},
+		{"other series requester", "series", 202, `{"message":"No seasons available to request"}`, 8, rejected},
+		{"same series requester", "series", 202, `{"message":"No seasons available to request"}`, 7, accepted},
+		{"generic accepted", "series", 202, `{"message":"Processing"}`, 8, uncertain},
+		{"empty success", "series", 201, ``, 8, uncertain},
+		{"unconfirmed error", "series", 502, `{"message":"No seasons available to request"}`, 8, uncertain},
+		{"timeout", "movie", 408, ``, 8, uncertain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/auth/me":
+					_, _ = fmt.Fprint(w, `{"id":7}`)
+				case "/api/v1/request":
+					if r.Method != http.MethodPost {
+						_, _ = fmt.Fprint(w, `{"results":[]}`)
+						return
+					}
+					posts.Add(1)
+					w.WriteHeader(tc.status)
+					_, _ = fmt.Fprint(w, tc.reply)
+				case "/api/v1/movie/42", "/api/v1/tv/42":
+					_, _ = fmt.Fprintf(w, `{"mediaInfo":{"tmdbId":42,"mediaType":%q,"requests":[{"id":18,"status":2,"requestedBy":{"id":%d}}]}}`, strings.Split(r.URL.Path, "/")[3], tc.owner)
+				default:
+					_, _ = fmt.Fprint(w, `{}`)
+				}
+			}))
+			defer srv.Close()
+			c := conn(t, "main", srv.URL, false)
+			req := &pb.PlanRequest{Request: &pb.RequestDescriptor{MediaType: tc.media, ExternalIds: map[string]string{"tmdb": "42"}}, Connections: []*pb.RouterConnection{c}, Actions: []*pb.FulfillmentAction{{Id: "one", ConnectionId: c.Id, VariantId: "standard"}}}
+			plan, err := New().Plan(t.Context(), req)
+			if err != nil || len(plan.GetJobs()) != 1 {
+				t.Fatal(plan, err)
+			}
+			sub, err := New().Submit(t.Context(), &pb.SubmitRequest{Request: req.Request, Connections: req.Connections, Operations: []*pb.FulfillmentOperation{{TargetId: "7", OperationKey: "order", Job: plan.Jobs[0]}}})
+			if err != nil || len(sub.GetResults()) != 1 || posts.Load() != 1 {
+				t.Fatal(sub, err, posts.Load())
+			}
+			got := sub.Results[0]
+			if got.Outcome != tc.want || (tc.want == accepted && got.ExternalId != "18") || (tc.want != accepted && got.ExternalId != "") || (tc.want == rejected && got.GetDiagnostic().GetCode() != "duplicate") {
+				t.Fatal(got)
+			}
+		})
+	}
+}
