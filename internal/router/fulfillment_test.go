@@ -238,6 +238,13 @@ func TestMappedSeerrPermissionsOnSeparateSubmissions(t *testing.T) {
 }
 
 func TestLostSubmitReconcilesWithoutAnotherPost(t *testing.T) {
+	for _, mode := range []string{"admin", "mapped"} {
+		t.Run(mode, func(t *testing.T) { checkLostSubmit(t, mode) })
+	}
+}
+
+func checkLostSubmit(t *testing.T, mode string) {
+	t.Helper()
 	var posts atomic.Int32
 	var recovered atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -246,14 +253,23 @@ func TestLostSubmitReconcilesWithoutAnotherPost(t *testing.T) {
 			http.Error(w, "unknown", http.StatusBadGateway)
 			return
 		}
-		if r.URL.Path == "/api/v1/movie/42" && recovered.Load() {
-			fmt.Fprint(w, `{"mediaInfo":{"tmdbId":42,"mediaType":"movie","requests":[{"id":18,"status":2}]}}`)
+		if r.URL.Path == "/api/v1/auth/me" {
+			_, _ = fmt.Fprint(w, `{"id":7}`)
 			return
 		}
-		fmt.Fprint(w, `{}`)
+		if r.URL.Path == "/api/v1/movie/42" && recovered.Load() {
+			_, _ = fmt.Fprint(w, `{"mediaInfo":{"tmdbId":42,"mediaType":"movie","requests":[{"id":18,"status":2,"requestedBy":{"id":7}}]}}`)
+			return
+		}
+		if r.URL.Path == "/api/v1/movie/42" && mode == "mapped" {
+			_, _ = fmt.Fprint(w, `{"mediaInfo":{"tmdbId":42,"mediaType":"movie","requests":[{"id":17,"status":2,"requestedBy":{"id":8}}]}}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{}`)
 	}))
 	defer srv.Close()
 	c := conn(t, "movies", srv.URL, false)
+	c.Config.Fields["requester_mode"] = structpb.NewStringValue(mode)
 	req := &pb.PlanRequest{Request: &pb.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}}, Connections: []*pb.RouterConnection{c}, Actions: []*pb.FulfillmentAction{{Id: "one", ConnectionId: c.Id, VariantId: "standard"}}}
 	p, err := New().Plan(t.Context(), req)
 	if err != nil || len(p.GetJobs()) != 1 {
@@ -329,5 +345,59 @@ func TestDescriptionScopesServerFieldsByMedia(t *testing.T) {
 		if got := strings.Join(keys, ","); got != tc.want {
 			t.Errorf("media %q got %s, want %s", tc.media, got, tc.want)
 		}
+	}
+}
+
+func TestMappedRecoveryRequiresOneConfirmedOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name, email, user, owner string
+		required, duplicate      bool
+	}{
+		{name: "owner lookup unavailable"},
+		{name: "invalid owner", owner: `{"id":0}`},
+		{name: "mapping required", required: true, owner: `{"id":7}`},
+		{name: "lookup unavailable", email: "admin@admin.com", owner: `{"id":7}`},
+		{name: "no mapping now", email: "admin@admin.com", user: `{"results":[]}`, owner: `{"id":7}`},
+		{name: "missing mapped ID", email: "admin@admin.com", user: `{"results":[{"email":"admin@admin.com"}]}`, owner: `{"id":7}`},
+		{name: "two owner orders", owner: `{"id":7}`, duplicate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Errorf("unexpected write: %s", r.Method)
+				}
+				var result string
+				switch r.URL.Path {
+				case "/api/v1/auth/me":
+					result = tc.owner
+				case "/api/v1/user":
+					result = tc.user
+				case "/api/v1/movie/42":
+					orders := `{"id":18,"status":2,"requestedBy":{"id":7}}`
+					if tc.duplicate {
+						orders += `,{"id":19,"status":2,"requestedBy":{"id":7}}`
+					}
+					result = fmt.Sprintf(`{"mediaInfo":{"tmdbId":42,"mediaType":"movie","requests":[%s]}}`, orders)
+				}
+				if result == "" {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				_, _ = fmt.Fprint(w, result)
+			}))
+			defer srv.Close()
+			c := conn(t, "movies", srv.URL, false)
+			c.Config.Fields["requester_mode"] = structpb.NewStringValue("mapped")
+			c.Config.Fields["require_mapped_user"] = structpb.NewBoolValue(tc.required)
+			req := &pb.PlanRequest{Request: &pb.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}, RequesterEmail: tc.email}, Connections: []*pb.RouterConnection{c}, Actions: []*pb.FulfillmentAction{{Id: "one", ConnectionId: c.Id, VariantId: "standard"}}}
+			plan, err := New().Plan(t.Context(), req)
+			if err != nil || len(plan.GetJobs()) != 1 {
+				t.Fatal(plan, err)
+			}
+			st, err := New().GetStatus(t.Context(), &pb.GetStatusRequest{Request: req.Request, Connections: req.Connections, Operations: []*pb.FulfillmentOperation{{TargetId: "7", OperationKey: "order", Job: plan.Jobs[0]}}})
+			if err != nil || len(st.GetResults()) != 0 {
+				t.Fatal(st, err)
+			}
+		})
 	}
 }

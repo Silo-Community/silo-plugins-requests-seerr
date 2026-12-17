@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/seerr"
 	pb "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -360,18 +361,25 @@ func (s *Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitR
 			continue
 		}
 		body.UserID = user
-		response.Results = append(response.Results, submitOrder(ctx, client, op, body))
+		response.Results = append(response.Results, submitOrder(ctx, client, op, body, conn.Mapped && user == 0))
 	}
 	return response, nil
 }
 
-func submitOrder(ctx context.Context, client *httpclient.Client, op *pb.FulfillmentOperation, body seerr.CreateRequestBody) *pb.FulfillmentResult {
+func submitOrder(ctx context.Context, client *httpclient.Client, op *pb.FulfillmentOperation, body seerr.CreateRequestBody, adminFallback bool) *pb.FulfillmentResult {
 	mr, err := seerr.CreateRequest(ctx, client, body)
 	if err == nil && mr.ID > 0 {
 		return observed(op, mr)
 	}
 	if se, ok := errors.AsType[*httpclient.StatusError](err); ok && se.StatusCode >= 400 && se.StatusCode < 500 && se.StatusCode != 409 && se.StatusCode != 408 {
 		return failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, "rejected", "Seerr rejected the order.")
+	}
+	if adminFallback {
+		// The POST omits the user override. Only recover the API-key owner's request.
+		body.UserID, err = seerr.AuthenticatedUserID(ctx, client)
+		if err != nil {
+			return failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_UNCERTAIN, "uncertain", "Could not confirm acceptance in Seerr.")
+		}
 	}
 	if mr, err = seerr.RecoverRequest(ctx, client, body); err == nil {
 		return observed(op, mr)
@@ -391,12 +399,22 @@ func (*Server) GetStatus(ctx context.Context, req *pb.GetStatusRequest) (*pb.Get
 		client := httpclient.New(c.BaseUrl, c.ApiKey, nil)
 		var mr *seerr.MediaRequest
 		if op.ExternalId == "" {
-			if connectionFromRouter(c).Mapped {
-				u, e := seerr.FindUserByEmail(ctx, client, req.GetRequest().GetRequesterEmail())
-				if e != nil || u == nil {
-					continue
+			if conn := connectionFromRouter(c); conn.Mapped {
+				email := req.GetRequest().GetRequesterEmail()
+				// An absent email forces admin fallback at submission. A missing
+				// mapping today cannot prove which account submitted the order.
+				if strings.TrimSpace(email) == "" && !conn.RequireMappedUser {
+					body.UserID, err = seerr.AuthenticatedUserID(ctx, client)
+					if err != nil {
+						continue
+					}
+				} else {
+					u, e := seerr.FindUserByEmail(ctx, client, email)
+					if e != nil || u == nil || u.ID <= 0 {
+						continue
+					}
+					body.UserID = u.ID
 				}
-				body.UserID = u.ID
 			}
 			mr, err = seerr.RecoverRequest(ctx, client, body)
 		} else {

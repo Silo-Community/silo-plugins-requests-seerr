@@ -132,14 +132,20 @@ func requestPriority(status int) int {
 // confirming it returns a real user (a 200 from a login wall / proxy with a
 // non-user body must NOT pass).
 func Me(ctx context.Context, c *httpclient.Client) error {
+	_, err := AuthenticatedUserID(ctx, c)
+	return err
+}
+
+// AuthenticatedUserID identifies the API-key owner for requests sent without a user override.
+func AuthenticatedUserID(ctx context.Context, c *httpclient.Client) (int, error) {
 	var me struct {
 		ID int `json:"id"`
 	}
 	if err := c.GetJSON(ctx, "/api/v1/auth/me", &me); err != nil {
-		return err
+		return 0, err
 	}
 	if me.ID <= 0 {
-		return fmt.Errorf("seerr: /auth/me did not return an authenticated user")
+		return 0, fmt.Errorf("seerr: /auth/me did not return an authenticated user")
 	}
-	return nil
+	return me.ID, nil
 }
