@@ -105,8 +105,12 @@ func resolveServer(ctx context.Context, l *serverLister, conn Connection, mediaT
 // tier. A kind whose servers cannot be listed is left out, so the form falls
 // back to the field's static "Seerr default" option.
 func serverOptions(ctx context.Context, l *serverLister) map[string]*pluginv1.ConfigOptionList {
+	return serverOptionsForFields(ctx, l, serverFields)
+}
+
+func serverOptionsForFields(ctx context.Context, l *serverLister, fields []serverField) map[string]*pluginv1.ConfigOptionList {
 	out := map[string]*pluginv1.ConfigOptionList{}
-	for _, f := range serverFields {
+	for _, f := range fields {
 		servers, err := l.list(ctx, f.Kind)
 		if err != nil {
 			continue

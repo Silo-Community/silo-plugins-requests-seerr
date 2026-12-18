@@ -21,6 +21,7 @@ import (
 
 // Server implements the request_router.v1 RPCs. It is stateless.
 type Server struct {
+	pluginv1.UnimplementedRequestFulfillmentServer
 	pluginv1.UnimplementedRequestRouterServer
 }
 
@@ -78,14 +79,14 @@ func resolveRequesterUserID(ctx context.Context, client *httpclient.Client, conn
 		return 0, true
 	}
 	if user != nil {
-		return user.ID, false
+		return user.ID, user.ID <= 0
 	}
 	created, err := seerr.CreateUser(ctx, client, email, userPermissions(conn, requestHas4K))
 	if err != nil {
 		log.Printf("seerr: user create failed for %q: %v", email, err)
 		return 0, true
 	}
-	return created.ID, false
+	return created.ID, created.ID <= 0
 }
 
 // Fulfill submits one Seerr request per requested quality (is4k from the tier),
@@ -245,19 +246,31 @@ func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 			}
 			continue // transient errors: skip, retry next cycle
 		}
-		status := seerr.MapStatus(mr.Status, mr.MediaStatus())
-		st := &pluginv1.TargetStatus{
-			Quality:        tref.GetQuality(),
-			ConnectionId:   tref.GetConnectionId(),
-			Status:         status,
-			ExternalStatus: itoa(mr.MediaStatus()),
-		}
-		if status == "queued" || status == "downloading" {
-			st.Progress = downloadProgress(seerr.EvaluateProgress(mr.Downloads()))
-		}
+		st := observeRequest(mr)
+		st.Quality = tref.GetQuality()
+		st.ConnectionId = tref.GetConnectionId()
 		statuses = append(statuses, st)
 	}
 	return &pluginv1.CheckStatusResponse{Statuses: statuses}, nil
+}
+
+func observeRequest(mr *seerr.MediaRequest) *pluginv1.TargetStatus {
+	st := &pluginv1.TargetStatus{Status: seerr.MapStatus(mr.Status, mr.MediaStatus()), ExternalStatus: itoa(mr.MediaStatus())}
+	if st.Status != "queued" {
+		return st
+	}
+	st.Progress = downloadProgress(seerr.EvaluateProgress(mr.Downloads()))
+	switch {
+	case st.Progress.GetPhase() == seerr.PhaseDownloading:
+		st.Status = "downloading"
+	case mr.Status == seerr.StatusRequestPending:
+		st.Message = "Awaiting approval"
+	case mr.MediaStatus() == seerr.MediaStatusPartiallyAvailable:
+		st.Message = "Partially available"
+	case mr.MediaStatus() == seerr.MediaStatusProcessing:
+		st.Message = "Waiting for download"
+	}
+	return st
 }
 
 // downloadProgress converts the aggregate to the wire message. Nil stays nil,
