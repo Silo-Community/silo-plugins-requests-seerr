@@ -3,21 +3,35 @@ package router
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
-	"strconv"
-	"strings"
+	"sort"
 
 	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/seerr"
 	pb "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/fulfillment"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
 func (*Server) DescribeConnection(ctx context.Context, req *pb.DescribeConnectionRequest) (*pb.DescribeConnectionResponse, error) {
 	c := connectionFromRouter(req.GetConnection())
-	d := &pb.DescribeConnectionResponse{DisplayName: "Seerr", Revision: "1", MediaTypes: []string{"movie", "series"}, RequiredIds: []string{"tmdb"}, Variants: []*pb.FulfillmentVariant{{Id: "standard", Label: "Standard", IsDefault: true}}, SupportsDelegation: true}
+	negotiated := req.GetHost() != nil
+	d := &pb.DescribeConnectionResponse{
+		DisplayName: "Seerr", Revision: "1", MediaTypes: []string{"movie", "series"}, RequiredIds: []string{"tmdb"},
+		Variants: []*pb.FulfillmentVariant{variant(false, negotiated)}, SupportsSeasons: negotiated, SupportsDelegation: !negotiated,
+	}
 	if c.Supports4K {
-		d.Variants = append(d.Variants, &pb.FulfillmentVariant{Id: "uhd", Label: "4K", Is_4K: true})
+		d.Variants = append(d.Variants, variant(true, negotiated))
+	}
+	if negotiated {
+		d.FieldRoles = map[string]string{"profile_id": fulfillment.FieldRoleProfile, "root_folder": fulfillment.FieldRoleFolder}
+		if fulfillment.CheckEvidence(req.Host, d.Variants[0].Attributes) != nil {
+			return &pb.DescribeConnectionResponse{Diagnostics: []*pb.FulfillmentDiagnostic{{Code: "evidence", Message: "The host cannot verify the requested resolution."}}}, nil
+		}
+	}
+	if req.GetAction() != nil && !matchesOffer(req.Host, req.Action, c) {
+		return &pb.DescribeConnectionResponse{Diagnostics: []*pb.FulfillmentDiagnostic{{Code: "version", Message: "The requested version has changed."}}}, nil
 	}
 	media := seerrMedia(req.GetMediaType())
 	var fields []serverField
@@ -88,7 +102,7 @@ func validateDestination(ctx context.Context, req *pb.ValidateDestinationRequest
 		return v, nil
 	}
 	uhd := action.GetVariantId() == "uhd"
-	if (uhd && !c.Supports4K) || (!uhd && action.GetVariantId() != "" && action.GetVariantId() != "standard") {
+	if !matchesOffer(req.GetHost(), action, c) {
 		v.FieldErrors["variant_id"] = "This Seerr connection does not offer that version."
 		return v, nil
 	}
@@ -222,8 +236,13 @@ func findConnection(cs []*pb.RouterConnection, id string) *pb.RouterConnection {
 func (s *Server) Plan(ctx context.Context, req *pb.PlanRequest) (*pb.PlanResponse, error) {
 	p := &pb.PlanResponse{}
 	_, _, idErr := mediaTypeAndID(req.GetRequest())
+	owners := make(map[string]int)
 	seen := map[string]bool{}
-	for _, a := range req.GetActions() {
+	// Two connections can address the same upstream. An optional alias
+	// must never consume the only order for a required action.
+	actions := slices.Clone(req.GetActions())
+	sort.SliceStable(actions, func(i, j int) bool { return actions[i].GetRequired() && !actions[j].GetRequired() })
+	for _, a := range actions {
 		omit := func(code, msg string) {
 			p.Omissions = append(p.Omissions, &pb.FulfillmentOmission{ActionId: a.GetId(), Reason: &pb.FulfillmentDiagnostic{Code: code, Message: msg}})
 		}
@@ -236,11 +255,13 @@ func (s *Server) Plan(ctx context.Context, req *pb.PlanRequest) (*pb.PlanRespons
 			omit("missing_id", "Seerr needs a TMDB ID.")
 			continue
 		}
-		if req.GetExactSeasons() {
-			omit("scope", "Seerr can only request a whole series.")
+		if _, err := seerr.RequestSeasons(req.Request.Seasons); err != nil ||
+			req.ExactSeasons && (req.Host == nil || len(req.Request.Seasons) == 0) ||
+			req.Request.MediaType != "series" && len(req.Request.Seasons) > 0 {
+			omit("scope", "Choose valid seasons for this series.")
 			continue
 		}
-		v, err := s.ValidateDestination(ctx, &pb.ValidateDestinationRequest{Connection: c, MediaType: req.GetRequest().GetMediaType(), Action: a})
+		v, err := s.ValidateDestination(ctx, &pb.ValidateDestinationRequest{Connection: c, MediaType: req.GetRequest().GetMediaType(), Action: a, Host: req.Host})
 		if err != nil {
 			return nil, err
 		}
@@ -249,27 +270,32 @@ func (s *Server) Plan(ctx context.Context, req *pb.PlanRequest) (*pb.PlanRespons
 			continue
 		}
 		if len(v.FieldErrors) > 0 {
-			for _, msg := range v.FieldErrors {
-				omit("destination", msg)
-				break
-			}
+			first := slices.Sorted(maps.Keys(v.FieldErrors))[0]
+			omit("destination", v.FieldErrors[first])
 			continue
 		}
-		variant, label := "standard", "Standard"
-		if a.GetVariantId() == "uhd" {
-			variant, label = "uhd", "4K"
-		}
-		key := c.Id + ":" + variant
+		offered := variant(a.GetVariantId() == "uhd", req.Host != nil)
+		key := serviceAddress(c) + ":" + offered.Id
 		if seen[key] {
 			omit("duplicate", "This connection already has an order for that version.")
 			continue
 		}
+		job := fulfillment.SingleJob(a, offered)
+		job.ConnectionId, job.Key, job.Settings = c.Id, c.Id+":"+offered.Id, v.Settings
+		if req.Host != nil {
+			job.Key = orderKey(c, req.RequestId, req.Request, offered.Id)
+			job.Recovery, err = planOwner(ctx, c, job, owners)
+			if err != nil {
+				omit("owner", "Could not establish the Seerr account for this order.")
+				continue
+			}
+		}
 		seen[key] = true
-		p.Jobs = append(p.Jobs, &pb.FulfillmentJob{ConnectionId: c.Id, Key: key, VariantId: variant, Label: label, ActionIds: []string{a.Id}, Settings: v.Settings})
+		p.Jobs = append(p.Jobs, job)
 	}
 	// The host can claim and dispatch each job separately. For a newly
 	// mapped user submit the 4K job first, so only a validated 4K submission
-	// grants those permissions. Keep other connections in their own slots.
+	// asks for those permissions. Keep other connections in their own slots.
 	for i, job := range p.Jobs {
 		if job.VariantId != "uhd" || !connectionFromRouter(findConnection(req.Connections, job.ConnectionId)).Mapped {
 			continue
@@ -288,8 +314,8 @@ func failure(op *pb.FulfillmentOperation, outcome pb.FulfillmentOutcome, code, m
 	return &pb.FulfillmentResult{TargetId: op.GetTargetId(), Outcome: outcome, Diagnostic: &pb.FulfillmentDiagnostic{Code: code, Message: message, Retryable: outcome == pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_RETRYABLE}}
 }
 
-func observed(op *pb.FulfillmentOperation, mr *seerr.MediaRequest) *pb.FulfillmentResult {
-	st := observeRequest(mr)
+func observed(op *pb.FulfillmentOperation, mr *seerr.MediaRequest, body seerr.CreateRequestBody) *pb.FulfillmentResult {
+	st := observeRequestFor(mr, body)
 	out := &pb.FulfillmentResult{TargetId: op.GetTargetId(), Outcome: pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ACCEPTED, ExternalId: itoa(mr.ID), Status: st.Status, Progress: st.Progress}
 	if st.Message != "" {
 		out.Wording = &pb.RequestStatusWording{Label: st.Message}
@@ -304,7 +330,13 @@ func orderFor(d *pb.RequestDescriptor, j *pb.FulfillmentJob) (seerr.CreateReques
 	}
 	body := seerr.CreateRequestBody{MediaType: mt, MediaID: id, Is4K: j.GetVariantId() == "uhd"}
 	if mt == "tv" {
-		body.Seasons = "all"
+		body.Seasons, err = seerr.RequestSeasons(d.GetSeasons())
+		if err != nil {
+			return body, err
+		}
+		body.RequireWholeSeries = fulfillment.UsesResults(j) && len(d.GetSeasons()) == 0
+	} else if len(d.GetSeasons()) > 0 {
+		return body, errors.New("unexpected seasons for movie")
 	}
 	f := serverFieldFor(mt, body.Is4K)
 	server, ok := j.GetSettings().AsMap()[f.Key]
@@ -319,118 +351,4 @@ func orderFor(d *pb.RequestDescriptor, j *pb.FulfillmentJob) (seerr.CreateReques
 	body.RootFolder, _ = settings["root_folder"].(string)
 	body.ServerID, err = parseServerID(server)
 	return body, err
-}
-
-func (s *Server) Submit(ctx context.Context, req *pb.SubmitRequest) (*pb.SubmitResponse, error) {
-	response := &pb.SubmitResponse{}
-	users := map[string]int{}
-	for _, op := range req.GetOperations() {
-		j := op.GetJob()
-		c := findConnection(req.GetConnections(), j.GetConnectionId())
-		body, err := orderFor(req.GetRequest(), j)
-		if c == nil || err != nil || j.GetConnectionId() == "" || op.GetOperationKey() == "" || op.GetTargetId() == "" || op.GetExternalId() != "" {
-			response.Results = append(response.Results, failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, "invalid", "Check the planned order."))
-			continue
-		}
-		v, err := validateDestination(ctx, &pb.ValidateDestinationRequest{Connection: c, MediaType: req.Request.MediaType, Action: &pb.FulfillmentAction{ConnectionId: c.Id, VariantId: j.VariantId, Overrides: j.Settings}}, true)
-		if err != nil || len(v.GetDiagnostics()) > 0 {
-			response.Results = append(response.Results, failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_RETRYABLE, "server_lookup", "Could not verify the selected server."))
-			continue
-		}
-		if len(v.GetFieldErrors()) > 0 {
-			code, message := "destination", "The selected server is no longer available."
-			if v.FieldErrors["profile_id"] != "" || v.FieldErrors["root_folder"] != "" {
-				code, message = "choices", "The selected quality profile or library folder is no longer available."
-			}
-			response.Results = append(response.Results, failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, code, message))
-			continue
-		}
-		conn := connectionFromRouter(c)
-		client := httpclient.New(conn.BaseURL, conn.APIKey, nil)
-		user, ok := users[c.Id]
-		if !ok {
-			var failed bool
-			user, failed = resolveRequesterUserID(ctx, client, conn, req.Request.RequesterEmail, body.Is4K)
-			if failed && conn.RequireMappedUser {
-				user = -1
-			}
-			users[c.Id] = user
-		}
-		if user < 0 {
-			response.Results = append(response.Results, failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, "mapping", "Could not map the requester."))
-			continue
-		}
-		body.UserID = user
-		response.Results = append(response.Results, submitOrder(ctx, client, op, body))
-	}
-	return response, nil
-}
-
-func submitOrder(ctx context.Context, client *httpclient.Client, op *pb.FulfillmentOperation, body seerr.CreateRequestBody) *pb.FulfillmentResult {
-	mr, err := seerr.CreateRequest(ctx, client, body)
-	if err == nil && mr.ID > 0 {
-		return observed(op, mr)
-	}
-	// Seerr returns NoSeasonsAvailableError as a message-only 202. The
-	// SDK decodes all 2xx replies alike, so require Seerr's exact TV message.
-	duplicate := err == nil && body.MediaType == "tv" && mr.Message == "No seasons available to request"
-	if se, ok := errors.AsType[*httpclient.StatusError](err); ok {
-		duplicate = se.StatusCode == 409
-		if se.StatusCode >= 400 && se.StatusCode < 500 && !duplicate && se.StatusCode != 408 {
-			return failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, "rejected", "Seerr rejected the order.")
-		}
-	}
-	if mr, err = seerr.RecoverRequest(ctx, client, body); err == nil {
-		return observed(op, mr)
-	}
-	if duplicate {
-		return failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_REJECTED, "duplicate", "Already requested in Seerr.")
-	}
-	return failure(op, pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_UNCERTAIN, "uncertain", "Could not confirm acceptance in Seerr.")
-}
-
-func (*Server) GetStatus(ctx context.Context, req *pb.GetStatusRequest) (*pb.GetStatusResponse, error) {
-	out := &pb.GetStatusResponse{}
-	for _, op := range req.GetOperations() {
-		j := op.GetJob()
-		c := findConnection(req.GetConnections(), j.GetConnectionId())
-		body, err := orderFor(req.GetRequest(), j)
-		if c == nil || err != nil || j.GetConnectionId() == "" {
-			continue
-		}
-		client := httpclient.New(c.BaseUrl, c.ApiKey, nil)
-		var mr *seerr.MediaRequest
-		if op.ExternalId == "" {
-			if conn := connectionFromRouter(c); conn.Mapped {
-				email := req.GetRequest().GetRequesterEmail()
-				// An absent email forces admin fallback at submission. A missing
-				// mapping today cannot prove which account submitted the order.
-				if strings.TrimSpace(email) != "" || conn.RequireMappedUser {
-					u, e := seerr.FindUserByEmail(ctx, client, email)
-					if e != nil || u == nil || u.ID <= 0 {
-						continue
-					}
-					body.UserID = u.ID
-				}
-			}
-			mr, err = seerr.RecoverRequest(ctx, client, body)
-		} else {
-			id, e := strconv.Atoi(op.ExternalId)
-			if e != nil || id <= 0 {
-				continue
-			}
-			mr, err = seerr.GetRequest(ctx, client, id)
-			if se, ok := errors.AsType[*httpclient.StatusError](err); ok && se.StatusCode == 404 {
-				out.Results = append(out.Results, &pb.FulfillmentResult{TargetId: op.TargetId, ExternalId: op.ExternalId, Outcome: pb.FulfillmentOutcome_FULFILLMENT_OUTCOME_ACCEPTED, Status: "failed", Wording: &pb.RequestStatusWording{Label: "Removed from Seerr"}})
-				continue
-			}
-			if err == nil && (mr.ID != id || mr.Media.TMDBID != body.MediaID || mr.Media.MediaType != body.MediaType || mr.Is4K != body.Is4K || body.ServerID != nil && (mr.ServerID == nil || *mr.ServerID != *body.ServerID)) {
-				continue
-			}
-		}
-		if err == nil {
-			out.Results = append(out.Results, observed(op, mr))
-		}
-	}
-	return out, nil
 }

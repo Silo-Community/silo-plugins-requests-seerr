@@ -176,6 +176,8 @@ func TestMappedSeerrPermissionsOnSeparateSubmissions(t *testing.T) {
 			var created, orders atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
+				case r.URL.Path == "/api/v1/settings/public":
+					fmt.Fprint(w, `{"emailEnabled":true}`)
 				case r.URL.Path == "/api/v1/user" && r.Method == "GET":
 					if created.Load() == 0 {
 						fmt.Fprint(w, `{"results":[]}`)

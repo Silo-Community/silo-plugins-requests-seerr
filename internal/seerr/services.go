@@ -41,8 +41,10 @@ func ListServers(ctx context.Context, c *httpclient.Client, kind string) ([]Serv
 type ServerOptions struct {
 	Server struct {
 		Server
-		ActiveProfileID int    `json:"activeProfileId"`
-		ActiveDirectory string `json:"activeDirectory"`
+		ActiveProfileID      int    `json:"activeProfileId"`
+		ActiveDirectory      string `json:"activeDirectory"`
+		ActiveAnimeProfileID int    `json:"activeAnimeProfileId"`
+		ActiveAnimeDirectory string `json:"activeAnimeDirectory"`
 	} `json:"server"`
 	Profiles []struct {
 		ID   int    `json:"id"`

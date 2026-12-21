@@ -103,6 +103,8 @@ func TestMapStatus(t *testing.T) {
 	}{
 		{StatusRequestDeclined, MediaStatusAvailable, "failed"},
 		{StatusRequestFailed, MediaStatusPending, "failed"},
+		{StatusRequestCompleted, MediaStatusDeleted, "failed"},
+		{StatusRequestApproved, MediaStatusBlocklisted, "failed"},
 		{StatusRequestApproved, MediaStatusAvailable, "completed"},
 		{StatusRequestCompleted, MediaStatusUnknown, "completed"},
 		{StatusRequestApproved, MediaStatusProcessing, "queued"},

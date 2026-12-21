@@ -1,84 +1,95 @@
 # Silo Requests: Seerr
 
-A Silo `request_router.v1` plugin that fulfills content requests by submitting
-them to a [Seerr](https://github.com/seerr-team/seerr) (Overseerr/Jellyseerr-
-compatible) instance. Seerr manages its own Sonarr/Radarr; this plugin is a thin
-adapter.
+Send Silo requests for movies, series or selected seasons to
+[Seerr](https://github.com/seerr-team/seerr). Seerr manages its own
+Radarr and Sonarr services. The plugin uses the Seerr API also used by
+Jellyseerr and Overseerr.
 
-## Connection config
+## Connection and approval
 
-Each connection carries a Seerr **base URL** + **API key** (host chrome) and one
-plugin setting:
+Add the Seerr base URL and API key in Silo. The plugin checks the API
+account through `GET /api/v1/auth/me`. Use an account with permission to
+make requests for the configured versions. Seerr can require its own
+approval after Silo approves a request. Silo shows **Awaiting approval**
+while that order is pending.
 
-- **This Seerr handles 4K requests** (`supports_4k`, default off) — enable only
-  if the Seerr instance has a 4K Sonarr/Radarr configured. When off, 2160p
-  requests are not sent to this connection.
+Choose who owns each request.
 
-## API key requirement
+- **Admin user (API key owner)** is the default. The plugin verifies this
+  account when planning and again before sending an order.
+- **Map to Silo users** looks up the requester's email on this Seerr
+  connection. The API account needs permission to manage users and make
+  requests on their behalf. If a match is missing, the plugin can ask Seerr
+  to create a local account. This can send the requester an email. Seerr
+  3.5 requires email delivery for this signup. You can create accounts in
+  Seerr ahead of time if email delivery is off.
+- Enable **Fail the request if the user can't be mapped** to require a
+  match. Otherwise the plugin can fall back to the API key owner.
+- `auto_approve` asks for automatic approval permissions when creating a
+  mapped account. Seerr 3.5 applies its own default permissions to new
+  accounts and uses the authenticated caller's permissions to decide
+  approval. The plugin never edits an existing user's permissions.
 
-The API key (Settings → General in Seerr) **must belong to a Seerr admin /
-auto-approve user**. Silo is the sole approval authority; requests created via
-the API auto-approve and hand off to Seerr's Sonarr/Radarr immediately. A
-non-admin key would leave requests pending in Seerr (visible as `queued` in Silo
-that never advances). `TestConnection` (`GET /api/v1/auth/me`) surfaces an
-invalid key.
+## Versions and seasons
 
-## How requests map
+The plugin supports `request_router.v1` and revision 1 of the SDK's request
+fulfillment service. With `results.v1` the connection offers Standard
+(`standard`, known height below 2160). Enable **This Seerr handles 4K
+requests** (`supports_4k`) to also offer 4K (`uhd`, height 2160). Configure
+the corresponding Radarr or Sonarr services in Seerr first. Both versions
+can be requested independently. Silo controls access, review and which
+defaults it orders. It verifies the files in its own library.
 
-- Each requested quality becomes one Seerr request: HD → `is4k:false`, 2160p →
-  `is4k:true` (skipped when `supports_4k` is off).
-- `series` → Seerr `mediaType: "tv"` with `seasons: "all"`; movies use
-  `mediaType: "movie"`. Media is identified by **TMDB id**.
-- The legacy router looks up the existing request after a duplicate (HTTP 409).
-  Planned orders reuse a duplicate only when the plugin can verify a single
-  matching request for the same owner. Otherwise, Silo receives a rejection
-  and leaves the existing order alone.
-- Each target follows its own tier of the Seerr media: HD reads `status`, 4K
-  reads `status4k`. A 4K target keeps downloading after the HD copy is
-  available.
+Orders use TMDB IDs. Movies use `mediaType: "movie"` and series use
+`mediaType: "tv"`. For TV, the plugin sends the selected season numbers
+or `"all"` for a whole series. Seerr excludes Specials and empty seasons
+from `"all"`. If a host explicitly requests Specials as season 0, Seerr
+must allow them. Current Silo API v2 accepts positive season numbers.
+If Seerr accepts only part of a planned selection, the order stays
+unconfirmed. Progress for named seasons excludes unrelated downloads.
 
-## Choosing Seerr's Radarr and Sonarr servers
+## Choosing downstream servers
 
-A Seerr with more than one Radarr or Sonarr server sends every request to the
-server it marks as default for that tier, unless the request names another.
-The connection's **Radarr and Sonarr servers** section names one per media type
-and tier:
-
-| Field | Requests it routes |
+| Connection or route field | Seerr destination |
 | --- | --- |
-| `radarr_server_id` | HD movies |
+| `radarr_server_id` | Standard movies |
 | `radarr_4k_server_id` | 4K movies |
-| `sonarr_server_id` | HD series |
+| `sonarr_server_id` | Standard series |
 | `sonarr_4k_server_id` | 4K series |
 
-- Each select lists the servers of its kind and tier that Seerr has. **Seerr
-  default** (the value `default`) keeps Seerr's own choice, as before. On a
-  route, it forces Seerr's own choice for that rule.
-- The plugin sends only `serverId`. Seerr applies the chosen server's own
-  quality profile, root folder and tags, and its override rules still run.
-- Silo request routes can override these fields per rule. A rule that matches
-  older movies, say, can send its HD tier to one Radarr server and its 4K tier
-  to another, without a second Seerr. Silo's rule editor shows all four fields
-  on every rule: a Movies rule uses only the Radarr fields and a Series rule
-  only the Sonarr ones, so leave the others on Server default. The labels say
-  which media type each field is for.
-- A server id Seerr does not have, or a 4K server picked for HD (or the
-  reverse), fails that target with a message saying which field is wrong.
-  Seerr would otherwise send the request to its default server without saying
-  so. Saving the connection checks the picks when Seerr responds; an
-  unreachable Seerr does not block saving. Optional server lookups share a
-  ten-second budget and return earlier when the caller's deadline is shorter.
-- The plugin's `TestConnection` RPC also checks the picks. Silo's current web
-  **Test** button loads the server choices instead, so its success message
-  does not confirm that the selected ids are valid or Seerr is reachable.
-- An existing request is reused only when its stored server id matches an
-  explicit selection. A different or unknown destination fails with a message;
-  changing a route does not move a request already submitted to Seerr.
-- Seerr can reuse an id after a server is deleted. Check the connection and
-  route selections whenever you replace a Radarr or Sonarr server in Seerr.
-- Seerr tracks availability across servers for each quality tier. An already
-  available title is not copied to another server, and requesting a partly
-  requested series on another Sonarr adds only its remaining seasons there.
+**Seerr default** lets Seerr choose its default for that version. An
+explicit server ID, including zero, must exist and serve that version.
+Check the stored selections after replacing a server in Seerr because
+Seerr can reuse IDs.
+
+Silo routes can override the connection settings. An administrator can
+also let requesters or approvers choose a quality profile or library folder.
+The plugin resolves the actual server before offering its choices and
+checks the selection before submission. A changed default cannot move a
+profile selection to another server. When available, Sonarr's anime profile
+and directory supply the initial choices for an anime series. Requesters
+see numbered folders. Seerr applies its own settings for omitted fields.
+
+## Recovery and upgrades
+
+Planning makes no changes to Seerr. For negotiated mapped orders the
+plugin saves the effective Seerr user ID and operation reference in Silo's
+private, versioned plugin state before submitting the media request. It
+keeps the original account across restarts, retries and email changes.
+Preserve the installation's state when upgrading. If state is missing or
+full, the plugin cannot safely establish a new claim or verify a lost
+mapping. It never evicts another request to make room.
+
+A duplicate movie (HTTP 409) or Seerr's TV reply “No seasons available to
+request” can reuse a single matching order. Recovery checks the original
+account, title, version, server and any selected profile, folder and
+seasons. A lost reply or ambiguous match requires confirmation. Status
+checks never create a user or place another request. An administrator can
+retry a rejected order in Silo after checking its destination.
+
+Older hosts continue to use `Fulfill` and `CheckStatus`. A stored request
+from the original planner can still be checked by its Seerr ID if it
+includes a newly announced season alongside those already airing.
 
 ## Download progress
 

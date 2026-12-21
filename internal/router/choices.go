@@ -108,6 +108,10 @@ func describeRequestFields(ctx context.Context, req *pb.DescribeConnectionReques
 	}
 	d.Revision = choiceRevision(f, id)
 	pid := &opts.Server.ActiveProfileID
+	anime := media == "tv" && req.GetRequest().GetIsAnime()
+	if anime && opts.Server.ActiveAnimeProfileID > 0 {
+		pid = &opts.Server.ActiveAnimeProfileID
+	}
 	if p, ok := overrides[profile.Key]; ok {
 		pid, _ = parseServerID(p)
 	}
@@ -121,6 +125,9 @@ func describeRequestFields(ctx context.Context, req *pb.DescribeConnectionReques
 		}
 	}
 	path := opts.Server.ActiveDirectory
+	if anime && opts.Server.ActiveAnimeDirectory != "" {
+		path = opts.Server.ActiveAnimeDirectory
+	}
 	if v, ok := overrides[folder.Key]; ok {
 		path, _ = v.(string)
 	}

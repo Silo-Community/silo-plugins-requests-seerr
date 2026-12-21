@@ -1,14 +1,13 @@
 // Package router implements the request_router.v1 RPCs over a Seerr
-// (Overseerr/Jellyseerr) backend. The Server holds no state and stores no
-// credentials; every call carries its own connections.
+// (Overseerr/Jellyseerr) backend. Every call carries its own credentials.
 package router
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,10 +18,11 @@ import (
 	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/seerr"
 )
 
-// Server implements the request_router.v1 RPCs. It is stateless.
+// Server implements the request router and its fulfillment companion.
 type Server struct {
 	pluginv1.UnimplementedRequestFulfillmentServer
 	pluginv1.UnimplementedRequestRouterServer
+	owners ownerStore
 }
 
 // New returns a ready-to-serve request router.
@@ -31,9 +31,12 @@ func New() *Server { return &Server{} }
 // mediaTypeAndID translates the Silo descriptor into Seerr's mediaType + TMDB
 // id. Seerr uses "tv" for series and identifies media by TMDB id only.
 func mediaTypeAndID(d *pluginv1.RequestDescriptor) (mediaType string, tmdbID int, err error) {
-	mediaType = "movie"
-	if d.GetMediaType() == "series" {
-		mediaType = "tv"
+	mediaType = seerrMedia(d.GetMediaType())
+	if mediaType == "" {
+		return "", 0, errors.New("Seerr requires a movie or series")
+	}
+	if mediaType != "tv" && len(d.GetSeasons()) > 0 {
+		return "", 0, errors.New("seasons can only be requested for a series")
 	}
 	raw := d.GetExternalIds()["tmdb"]
 	tmdbID, convErr := strconv.Atoi(raw)
@@ -43,10 +46,8 @@ func mediaTypeAndID(d *pluginv1.RequestDescriptor) (mediaType string, tmdbID int
 	return mediaType, tmdbID, nil
 }
 
-// userPermissions builds a created Seerr user's Overseerr permission bitfield:
-// everyone may request 1080p; REQUEST_4K when the request carries a 4K quality
-// (host-decided per the requester's max quality / global force-dual);
-// AUTO_APPROVE(+4K) when the connection auto-approves.
+// userPermissions requests the permissions for this connection's validated
+// destinations. The Seerr installation controls permissions on new accounts.
 func userPermissions(conn Connection, requestHas4K bool) int {
 	bits := seerr.PermRequest
 	if requestHas4K {
@@ -64,30 +65,66 @@ func userPermissions(conn Connection, requestHas4K bool) int {
 // resolveRequesterUserID returns the Seerr user id to attribute the request to.
 // mapFailed is true only in mapped mode when no user could be resolved/created
 // (missing email or a lookup/create error); the caller decides whether that means
-// admin fallback (userID 0) or a hard request failure. Resolved once per request
-// against the first connection's Seerr.
+// admin fallback (userID 0) or a hard request failure. IDs are local to one Seerr instance.
 func resolveRequesterUserID(ctx context.Context, client *httpclient.Client, conn Connection, email string, requestHas4K bool) (userID int, mapFailed bool) {
 	if !conn.Mapped {
 		return 0, false
 	}
-	if strings.TrimSpace(email) == "" {
-		return 0, true
+	id, _, err := mappedUser(ctx, client, conn, email, requestHas4K)
+	return id, err != nil
+}
+
+var errMappingUnavailable = errors.New("a Seerr account is required")
+
+// A conflict or lost create response can mean another request provisioned
+// the account. Check the original address once without sending a second invite.
+func mappedUser(ctx context.Context, client *httpclient.Client, conn Connection, email string, requestHas4K bool) (id int, wrote bool, err error) {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return 0, false, errMappingUnavailable
 	}
 	user, err := seerr.FindUserByEmail(ctx, client, email)
 	if err != nil {
-		log.Printf("seerr: user lookup failed for %q: %v", email, err)
-		return 0, true
+		return 0, false, err
 	}
-	if user != nil {
-		return user.ID, user.ID <= 0
+	if user == nil {
+		settings, err := seerr.Settings(ctx, client)
+		if err != nil {
+			return 0, false, err
+		}
+		if settings.EmailEnabled != nil && !*settings.EmailEnabled {
+			return 0, false, errMappingUnavailable
+		}
+		wrote = true
+		user, err = seerr.CreateUser(ctx, client, email, userPermissions(conn, requestHas4K))
+		if err != nil || user.ID <= 0 {
+			user, err = seerr.FindUserByEmail(ctx, client, email)
+			if err != nil || user == nil {
+				return 0, true, errOwnerUnknown
+			}
+		}
 	}
-	created, err := seerr.CreateUser(ctx, client, email, userPermissions(conn, requestHas4K))
-	if err != nil {
-		log.Printf("seerr: user create failed for %q: %v", email, err)
-		return 0, true
+	if user.ID <= 0 || user.Email != "" && !strings.EqualFold(strings.TrimSpace(user.Email), email) {
+		return 0, wrote, errOwnerUnknown
 	}
-	return created.ID, created.ID <= 0
+	return user.ID, wrote, nil
 }
+
+func checkSpecials(ctx context.Context, client *httpclient.Client, seasons []int32) error {
+	if !slices.Contains(seasons, 0) {
+		return nil
+	}
+	settings, err := seerr.Settings(ctx, client)
+	if err != nil {
+		return err
+	}
+	if settings.SpecialsEnabled != nil && !*settings.SpecialsEnabled {
+		return errSpecialsDisabled
+	}
+	return nil
+}
+
+var errSpecialsDisabled = errors.New("special episodes are disabled in Seerr")
 
 // Fulfill submits one Seerr request per requested quality (is4k from the tier),
 // returning one FulfillmentTarget each. Per-target containment: one failing
@@ -100,23 +137,13 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 		return &pluginv1.FulfillResponse{Message: idErr.Error()}, nil
 	}
 
-	requestHas4K := false
-	for _, q := range req.GetQualities() {
-		if q.GetIs4K() {
-			requestHas4K = true
-			break
+	order := seerr.CreateRequestBody{MediaType: mediaType, MediaID: tmdbID}
+	if mediaType == "tv" {
+		seasons, err := seerr.RequestSeasons(d.GetSeasons())
+		if err != nil {
+			return &pluginv1.FulfillResponse{Message: err.Error()}, nil
 		}
-	}
-
-	userID := 0
-	if len(req.GetConnections()) > 0 {
-		first := connectionFromRouter(req.GetConnections()[0])
-		fc := httpclient.New(first.BaseURL, first.APIKey, nil)
-		id, mapFailed := resolveRequesterUserID(ctx, fc, first, d.GetRequesterEmail(), requestHas4K)
-		if mapFailed && first.RequireMappedUser {
-			return &pluginv1.FulfillResponse{Message: fmt.Sprintf("could not map requester %q to a Seerr user", d.GetRequesterEmail())}, nil
-		}
-		userID = id
+		order.Seasons = seasons
 	}
 
 	var targets []*pluginv1.FulfillmentTarget
@@ -124,21 +151,54 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 		conn := connectionFromRouter(c)
 		client := httpclient.New(conn.BaseURL, conn.APIKey, nil)
 		servers := newServerLister(client)
+		// Validate every tier before provisioning an account. Only a usable
+		// 4K destination on this Seerr can call for 4K permissions here.
+		type destination struct {
+			target *pluginv1.FulfillmentTarget
+			body   seerr.CreateRequestBody
+		}
+		var pending []destination
+		requestHas4K := false
 		for _, q := range req.GetQualities() {
-			is4k := q.GetIs4K()
-			if is4k && !conn.Supports4K {
-				continue // this connection does not fulfill 4K
-			}
-			serverID, err := resolveServer(ctx, servers, conn, mediaType, is4k)
-			if err != nil {
-				// Never fall back to Seerr's default server: the admin chose
-				// a server, and sending elsewhere would hide the mistake.
-				targets = append(targets, &pluginv1.FulfillmentTarget{
-					Quality: q.GetId(), ConnectionId: conn.ID, Status: "failed", Message: err.Error(),
-				})
+			if q.GetIs4K() && !conn.Supports4K {
 				continue
 			}
-			targets = append(targets, s.fulfillOne(ctx, client, conn.ID, q.GetId(), mediaType, tmdbID, is4k, userID, serverID))
+			t := &pluginv1.FulfillmentTarget{Quality: q.GetId(), ConnectionId: conn.ID}
+			targets = append(targets, t)
+			serverID, err := resolveServer(ctx, servers, conn, mediaType, q.GetIs4K())
+			if err != nil {
+				t.Status, t.Message = "failed", err.Error()
+				continue
+			}
+			body := order
+			body.Is4K, body.ServerID = q.GetIs4K(), serverID
+			pending = append(pending, destination{t, body})
+			requestHas4K = requestHas4K || body.Is4K
+		}
+		if len(pending) == 0 {
+			continue
+		}
+
+		if err := checkSpecials(ctx, client, d.GetSeasons()); err != nil {
+			for _, dst := range pending {
+				dst.target.Status, dst.target.Message = "failed", "Could not verify that Seerr accepts special episodes."
+			}
+			continue
+		}
+		userID, failed := resolveRequesterUserID(ctx, client, conn, d.GetRequesterEmail(), requestHas4K)
+		if failed && conn.RequireMappedUser {
+			const message = "could not map requester to a Seerr user"
+			if len(req.GetConnections()) == 1 && len(pending) == len(targets) {
+				return &pluginv1.FulfillResponse{Message: message}, nil
+			}
+			for _, dst := range pending {
+				dst.target.Status, dst.target.Message = "failed", message
+			}
+			continue
+		}
+		for _, dst := range pending {
+			dst.body.UserID = userID
+			fulfillOne(ctx, client, dst.target, dst.body)
 		}
 	}
 	if len(targets) == 0 {
@@ -147,45 +207,54 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 	return &pluginv1.FulfillResponse{Targets: targets}, nil
 }
 
-// fulfillOne submits a single (connection, quality) target.
-// serverID is nil for Seerr's default server for the tier.
-func (s *Server) fulfillOne(ctx context.Context, client *httpclient.Client, connID, quality, mediaType string, tmdbID int, is4k bool, userID int, serverID *int) *pluginv1.FulfillmentTarget {
-	t := &pluginv1.FulfillmentTarget{Quality: quality, ConnectionId: connID}
-	body := seerr.CreateRequestBody{MediaType: mediaType, MediaID: tmdbID, Is4K: is4k, ServerID: serverID}
-	if mediaType == "tv" {
-		body.Seasons = "all"
-	}
-	if userID > 0 {
-		body.UserID = userID
-	}
+// Older Seerr versions can return only an ID. Reject any conflicting
+// identity fields and always require an explicit season set to match.
+func matchesLegacyCreate(mr *seerr.MediaRequest, body seerr.CreateRequestBody) bool {
+	return mr.ID > 0 && mr.MatchesSeasons(body) &&
+		(mr.Media.TMDBID == 0 || mr.Media.TMDBID == body.MediaID) &&
+		(mr.Media.MediaType == "" || mr.Media.MediaType == body.MediaType) &&
+		(mr.TierOmitted || mr.Is4K == body.Is4K) &&
+		(body.UserID == 0 || mr.RequestedBy.ID == 0 || body.UserID == mr.RequestedBy.ID) &&
+		(body.ServerID == nil || mr.ServerID == nil || *body.ServerID == *mr.ServerID) &&
+		(body.ProfileID == nil || mr.ProfileID == nil || *body.ProfileID == *mr.ProfileID) &&
+		(body.RootFolder == "" || mr.RootFolder == "" || body.RootFolder == mr.RootFolder)
+}
 
+// fulfillOne submits a single (connection, quality) target.
+func fulfillOne(ctx context.Context, client *httpclient.Client, t *pluginv1.FulfillmentTarget, body seerr.CreateRequestBody) {
 	created, err := seerr.CreateRequest(ctx, client, body)
 	se, isStatusError := errors.AsType[*httpclient.StatusError](err)
 	switch {
 	case err == nil && created.ID > 0:
+		if !matchesLegacyCreate(created, body) {
+			t.Status, t.Message = "failed", "Seerr did not confirm the requested title, version, and seasons"
+			return
+		}
 		t.Status = "queued"
 		t.ExternalId = itoa(created.ID)
 		t.ExternalStatus = itoa(created.MediaStatus())
 	case err == nil:
-		// 2xx but no usable id (empty body): recover the existing request,
-		// the same way the duplicate path does. Never emit a queued target
-		// with a zero external id.
-		recoverExisting(ctx, client, t, mediaType, tmdbID, is4k, false, serverID)
+		recoverExisting(ctx, client, t, body, created.Message == "No seasons available to request")
 	case isStatusError && se.StatusCode == http.StatusConflict:
-		recoverExisting(ctx, client, t, mediaType, tmdbID, is4k, true, serverID)
+		recoverExisting(ctx, client, t, body, true)
+	case isStatusError:
+		t.Status, t.Message = "failed", fmt.Sprintf("Seerr returned HTTP %d", se.StatusCode)
 	default:
-		t.Status = "failed"
-		t.Message = err.Error()
+		t.Status, t.Message = "failed", "could not confirm the request in Seerr"
 	}
-	return t
 }
 
-// recoverExisting resolves an existing Seerr request id for the title,
-// used when a create returned no usable id (empty body) or 409
-// duplicate. duplicate selects the wording. On no match the target fails with a
-// clear message rather than queuing with a zero external id.
-func recoverExisting(ctx context.Context, client *httpclient.Client, t *pluginv1.FulfillmentTarget, mediaType string, tmdbID int, is4k, duplicate bool, serverID *int) {
-	if found, ferr := seerr.FindExistingRequest(ctx, client, mediaType, tmdbID, is4k, serverID); ferr == nil && found != nil {
+// recoverExisting resolves a duplicate or an empty create response. A mapped
+// user or an explicit season selection always requires an exact owner match.
+func recoverExisting(ctx context.Context, client *httpclient.Client, t *pluginv1.FulfillmentTarget, body seerr.CreateRequestBody, duplicate bool) {
+	var found *seerr.MediaRequest
+	var err error
+	if _, scoped := body.Seasons.([]int32); scoped || body.UserID > 0 {
+		found, err = seerr.RecoverRequest(ctx, client, body)
+	} else {
+		found, err = seerr.FindExistingRequest(ctx, client, body.MediaType, body.MediaID, body.Is4K, body.ServerID)
+	}
+	if err == nil && found != nil {
 		t.Status = "queued"
 		t.ExternalId = itoa(found.ID)
 		t.ExternalStatus = itoa(found.MediaStatus())
@@ -197,8 +266,8 @@ func recoverExisting(ctx context.Context, client *httpclient.Client, t *pluginv1
 		return
 	}
 	t.Status = "failed"
-	if serverID != nil {
-		t.Message = fmt.Sprintf("could not find the Seerr request on selected server id %d; an existing request may use a different or unspecified server", *serverID)
+	if body.ServerID != nil {
+		t.Message = fmt.Sprintf("could not find the Seerr request on selected server id %d; an existing request may use a different or unspecified server", *body.ServerID)
 	} else if duplicate {
 		t.Message = "already requested in Seerr but its request id could not be resolved"
 	} else {
@@ -214,6 +283,17 @@ func itoa(n int) string { return strconv.Itoa(n) }
 // whose probe errors, are skipped so one unreachable connection does not blank
 // the whole response.
 func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusRequest) (*pluginv1.CheckStatusResponse, error) {
+	d := req.GetRequest()
+	kind, mediaID, err := mediaTypeAndID(d)
+	order := seerr.CreateRequestBody{MediaType: kind, MediaID: mediaID}
+	if len(d.GetSeasons()) > 0 {
+		seasons, scopeErr := seerr.RequestSeasons(d.GetSeasons())
+		if err != nil || scopeErr != nil {
+			return &pluginv1.CheckStatusResponse{}, nil
+		}
+		order.Seasons = seasons
+	}
+
 	// Build one Seerr client per connection up front; the target loop reuses it.
 	byID := make(map[string]*httpclient.Client, len(req.GetConnections()))
 	for _, c := range req.GetConnections() {
@@ -228,7 +308,7 @@ func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 			continue
 		}
 		id, err := strconv.Atoi(tref.GetExternalId())
-		if err != nil || id <= 0 {
+		if err != nil || id <= 0 || itoa(id) != tref.GetExternalId() {
 			continue
 		}
 		mr, err := seerr.GetRequest(ctx, client, id)
@@ -246,7 +326,15 @@ func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 			}
 			continue // transient errors: skip, retry next cycle
 		}
-		st := observeRequest(mr)
+		if mr.ID != id || order.MediaID != 0 && mr.Media.TMDBID != 0 && order.MediaID != mr.Media.TMDBID ||
+			order.MediaType != "" && mr.Media.MediaType != "" && order.MediaType != mr.Media.MediaType {
+			continue
+		}
+		mr.LimitLegacySeasons(order)
+		if order.Seasons != nil && (mr.Media.TMDBID != order.MediaID || mr.Media.MediaType != order.MediaType || !mr.MatchesSeasons(order)) {
+			continue
+		}
+		st := observeRequestFor(mr, order)
 		st.Quality = tref.GetQuality()
 		st.ConnectionId = tref.GetConnectionId()
 		statuses = append(statuses, st)
@@ -254,12 +342,12 @@ func (s *Server) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 	return &pluginv1.CheckStatusResponse{Statuses: statuses}, nil
 }
 
-func observeRequest(mr *seerr.MediaRequest) *pluginv1.TargetStatus {
-	st := &pluginv1.TargetStatus{Status: seerr.MapStatus(mr.Status, mr.MediaStatus()), ExternalStatus: itoa(mr.MediaStatus())}
+func observeRequestFor(mr *seerr.MediaRequest, order seerr.CreateRequestBody) *pluginv1.TargetStatus {
+	st := &pluginv1.TargetStatus{Status: mr.StatusFor(order), ExternalStatus: itoa(mr.MediaStatus())}
 	if st.Status != "queued" {
 		return st
 	}
-	st.Progress = downloadProgress(seerr.EvaluateProgress(mr.Downloads()))
+	st.Progress = downloadProgress(seerr.EvaluateProgress(mr.DownloadsFor(order)))
 	switch {
 	case st.Progress.GetPhase() == seerr.PhaseDownloading:
 		st.Status = "downloading"

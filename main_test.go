@@ -3,6 +3,7 @@ package main
 import (
 	"testing"
 
+	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/fulfillment"
 	publicmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
 )
 
@@ -22,16 +23,14 @@ func TestEmbeddedManifestLoads(t *testing.T) {
 		t.Fatalf("capability: want request_router.v1/seerr got %q/%q", caps[0].GetType(), caps[0].GetId())
 	}
 	rr := caps[0].GetRequestRouter()
-	if rr.GetFulfillment().GetRevision() != 1 {
-		t.Fatal("missing fulfillment protocol")
+	if !fulfillment.SupportsResults(rr.GetFulfillment()) {
+		t.Fatal("missing fulfillment results")
 	}
 	if !rr.GetReportsDownloadProgress() {
 		t.Fatalf("request_router.reports_download_progress: want true")
 	}
-	// Seerr requests are whole-series ("seasons": "all"), so the plugin must
-	// not receive season-only requests.
-	if rr.GetSupportsSeasons() {
-		t.Fatalf("request_router.supports_seasons: want false")
+	if !rr.GetSupportsSeasons() {
+		t.Fatal("the host must be able to send selected seasons")
 	}
 
 	// The Radarr/Sonarr server picks are dynamic selects (so Silo's route
