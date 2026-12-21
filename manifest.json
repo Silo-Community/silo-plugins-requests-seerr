@@ -1,13 +1,13 @@
 {
   "plugin_id": "silo.requests.seerr",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "checksum": "__CHECKSUM__",
   "silo_api_version": "v1",
   "presentation": {
     "display_name": "Seerr Requests",
     "summary": "Submit Silo movie and series requests through a Seerr-compatible server.",
-    "description_markdown": "Connects Silo to Seerr, including Jellyseerr and Overseerr-compatible deployments. Seerr continues to manage its own Sonarr and Radarr services while the plugin maps Silo request identities, HD and 4K intent, and request status.",
-    "setup_markdown": "Install the plugin and add a Seerr connection in Silo with its base URL and an API key owned by a Seerr administrator or auto-approve user. Choose whether the connection handles 4K and whether requests should be attributed to the API-key owner or mapped to Silo users by email. Optionally, pick which of Seerr's Radarr and Sonarr servers HD and 4K requests go to; Silo request routes can override that choice per rule.",
+    "description_markdown": "Send movie, series and season requests to Seerr. Seerr manages its Radarr and Sonarr services. On servers with request planning, Silo can offer Standard and 4K separately and show the profiles and folders available for each choice.",
+    "setup_markdown": "Add your Seerr URL and API key. Choose the account that places requests and the Radarr or Sonarr server for each version. Enable 4K only if Seerr has a matching service. To map users by email, grant the API account permission to manage requests and users. Seerr 3.5 needs email delivery to create a new local account.",
     "homepage_url": "https://github.com/seerr-team/seerr",
     "source_url": "https://github.com/Silo-Community/silo-plugins-requests-seerr",
     "support_url": "https://github.com/Silo-Community/silo-plugins-requests-seerr/issues",
@@ -46,6 +46,8 @@
       "display_name": "Seerr",
       "description": "Fulfill content requests through a Seerr (Overseerr/Jellyseerr) instance.",
       "request_router": {
+        "fulfillment": {"revision": 1, "features": ["results.v1"]},
+        "supports_seasons": true,
         "reports_download_progress": true
       },
       "config_schema": [
@@ -68,7 +70,7 @@
                 "label": "Attribute requests to",
                 "control": "ADMIN_FORM_CONTROL_SELECT",
                 "default_value": "admin",
-                "description": "Admin user: all requests come from the API-key owner (auto-approved). Map to Silo users: attribute each request to the Seerr user matching the requester's email (created if missing).",
+                "description": "Use the API key owner or match the requester's email to a Seerr user. Seerr can create missing accounts and email the new users. If mapping fails, the API key owner places the order unless you require a match.",
                 "options": [
                   {
                     "value": "admin",
@@ -82,10 +84,10 @@
               },
               {
                 "key": "auto_approve",
-                "label": "Auto-approve requests",
+                "label": "Ask for automatic approval on new accounts",
                 "control": "ADMIN_FORM_CONTROL_SWITCH",
                 "default_value": true,
-                "description": "Mapped users' requests are auto-approved. Off: they land in Seerr's per-user approval queue.",
+                "description": "Request automatic approval permission when creating a mapped user. Seerr 3.5 uses its own default account permissions and checks the API key owner's permissions for approval.",
                 "show_when": [
                   {
                     "field": "requester_mode",
@@ -100,7 +102,7 @@
                 "label": "Fail the request if the user can't be mapped",
                 "control": "ADMIN_FORM_CONTROL_SWITCH",
                 "default_value": false,
-                "description": "On: a request whose Silo user can't be matched/created on Seerr fails instead of being submitted under the admin.",
+                "description": "Require a matching Seerr account before submitting any order for this requester.",
                 "show_when": [
                   {
                     "field": "requester_mode",

@@ -283,10 +283,17 @@ func TestFulfill4KExternalStatusReadsStatus4K(t *testing.T) {
 }
 
 func TestFulfillZeroTargetsReturnsMessage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unsupported tier must not look up or create accounts: %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	c := conn(t, "c1", srv.URL, false)
+	c.Config.Fields["requester_mode"] = structpb.NewStringValue("mapped")
 	resp, _ := New().Fulfill(context.Background(), &pluginv1.FulfillRequest{
-		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}},
+		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}, RequesterEmail: "viewer@example.com"},
 		Qualities:   []*pluginv1.RequestedQuality{{Id: "2160p", Is4K: true}},
-		Connections: []*pluginv1.RouterConnection{conn(t, "c1", "http://unused", false)},
+		Connections: []*pluginv1.RouterConnection{c},
 	})
 	if len(resp.GetTargets()) != 0 || resp.GetMessage() == "" {
 		t.Fatalf("want zero targets + a message, got %d targets msg=%q", len(resp.GetTargets()), resp.GetMessage())
@@ -295,12 +302,16 @@ func TestFulfillZeroTargetsReturnsMessage(t *testing.T) {
 
 func TestCheckStatusMapsAndSkipsMissingConnection(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// request 5 -> processing (downloading); request 6 -> available (completed)
+		// request 5 -> processing (queued); request 6 -> available (completed)
 		switch r.URL.Path {
 		case "/api/v1/request/5":
 			w.Write([]byte(`{"id":5,"status":2,"media":{"status":3}}`))
 		case "/api/v1/request/6":
 			w.Write([]byte(`{"id":6,"status":2,"media":{"status":5}}`))
+		case "/api/v1/request/7":
+			w.Write([]byte(`{"id":7,"status":2,"media":{"status":5,"mediaType":"movie","tmdbId":72}}`))
+		case "/api/v1/request/8":
+			w.Write([]byte(`{"id":8,"status":2,"media":{"status":5,"mediaType":"tv","tmdbId":1}}`))
 		default:
 			http.Error(w, "unexpected "+r.URL.Path, http.StatusNotFound)
 		}
@@ -312,6 +323,8 @@ func TestCheckStatusMapsAndSkipsMissingConnection(t *testing.T) {
 		Targets: []*pluginv1.TargetRef{
 			{Quality: "1080p", ConnectionId: "c1", ExternalId: "5"},
 			{Quality: "2160p", ConnectionId: "c1", ExternalId: "6"},
+			{Quality: "wrong-title", ConnectionId: "c1", ExternalId: "7"},
+			{Quality: "wrong-type", ConnectionId: "c1", ExternalId: "8"},
 			{Quality: "1080p", ConnectionId: "missing", ExternalId: "9"}, // connection not provided -> skipped
 		},
 		Connections: []*pluginv1.RouterConnection{conn(t, "c1", srv.URL, true)},
@@ -320,13 +333,13 @@ func TestCheckStatusMapsAndSkipsMissingConnection(t *testing.T) {
 		t.Fatalf("CheckStatus: %v", err)
 	}
 	if len(resp.GetStatuses()) != 2 {
-		t.Fatalf("want 2 statuses (missing connection skipped), got %d", len(resp.GetStatuses()))
+		t.Fatalf("want 2 statuses (missing connection and mismatched titles skipped), got %d", len(resp.GetStatuses()))
 	}
 	got := map[string]string{}
 	for _, st := range resp.GetStatuses() {
 		got[st.GetQuality()] = st.GetStatus()
 	}
-	if got["1080p"] != "downloading" || got["2160p"] != "completed" {
+	if got["1080p"] != "queued" || got["2160p"] != "completed" {
 		t.Fatalf("status mapping wrong: %+v", got)
 	}
 }
@@ -338,7 +351,7 @@ func TestCheckStatusCarriesDownloadProgress(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v1/request/5": // HD, downloading
 			w.Write([]byte(`{"id":5,"status":2,"is4k":false,"media":{"status":3,"status4k":3,"downloadStatus":[` + hdItem + `],"downloadStatus4k":[` + uhdItem + `]}}`))
-		case "/api/v1/request/6": // 4K, downloading: reads downloadStatus4k
+		case "/api/v1/request/6": // 4K, paused: reads downloadStatus4k
 			w.Write([]byte(`{"id":6,"status":2,"is4k":true,"media":{"status":3,"status4k":3,"downloadStatus":[` + hdItem + `],"downloadStatus4k":[` + uhdItem + `]}}`))
 		case "/api/v1/request/7": // available: a leftover queue item reports nothing
 			w.Write([]byte(`{"id":7,"status":2,"is4k":false,"media":{"status":5,"downloadStatus":[` + hdItem + `]}}`))
@@ -379,8 +392,8 @@ func TestCheckStatusCarriesDownloadProgress(t *testing.T) {
 		t.Fatalf("hd eta: want %v got %v", want, hd.GetEstimatedCompletion().AsTime())
 	}
 
-	if st := byQuality["uhd"]; st.GetStatus() != "downloading" {
-		t.Fatalf("4K status: want downloading, got %q", st.GetStatus())
+	if st := byQuality["uhd"]; st.GetStatus() != "queued" {
+		t.Fatalf("4K status: want queued, got %q", st.GetStatus())
 	}
 	uhd := byQuality["uhd"].GetProgress()
 	if uhd == nil || uhd.GetPhase() != "paused" || uhd.GetBytesTotal() != 4000 || uhd.GetBytesLeft() != 4000 || uhd.GetDownloads() != 1 {
@@ -512,13 +525,8 @@ func TestCheckStatusReadsTheRequestTiersMediaStatus(t *testing.T) {
 	}
 }
 
-// An approved request whose media Seerr has at Processing or Partially
-// Available, with nothing in its tier's download list, is downloading without
-// progress. The host polls a downloading target every minute only once it has
-// reported progress, so this keeps an idle target on the regular cadence. The
-// other tier is Available with a download in its list, to show neither its
-// status nor its list is read instead.
-func TestCheckStatusDownloadingWithEmptyQueueReportsNoProgress(t *testing.T) {
+// Only this tier’s download queue can establish that a transfer is active.
+func TestCheckStatusEmptyQueueRemainsQueued(t *testing.T) {
 	const otherTier = `[{"size":1000,"sizeLeft":250,"status":"downloading","estimatedCompletionTime":"2026-09-28T12:00:00.000Z","downloadId":"other"}]`
 	type tc struct {
 		name        string
@@ -579,8 +587,8 @@ func TestCheckStatusDownloadingWithEmptyQueueReportsNoProgress(t *testing.T) {
 		t.Fatalf("want %d statuses, got %d", len(cases), len(resp.GetStatuses()))
 	}
 	for _, st := range resp.GetStatuses() {
-		if st.GetStatus() != "downloading" {
-			t.Errorf("%s: status want downloading, got %q", st.GetQuality(), st.GetStatus())
+		if st.GetStatus() != "queued" {
+			t.Errorf("%s: status want queued, got %q", st.GetQuality(), st.GetStatus())
 		}
 		if st.GetProgress() != nil {
 			t.Errorf("%s: want no progress, got %+v", st.GetQuality(), st.GetProgress())
@@ -846,5 +854,36 @@ func TestListConfigOptionsAndValidateWithNoServerPicks(t *testing.T) {
 	})
 	if err != nil || len(val.GetFieldErrors()) != 0 || val.GetFormError() != "" {
 		t.Fatalf("want empty validate, got %+v err=%v", val, err)
+	}
+}
+
+func TestFulfillChecksMovieIdentityWhenReturned(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		is4k     bool
+		response string
+		want     string
+	}{
+		{"omitted tier", true, `{"id":9}`, "queued"},
+		{"wrong title", false, `{"id":9,"media":{"mediaType":"movie","tmdbId":72}}`, "failed"},
+		{"wrong kind", false, `{"id":9,"media":{"mediaType":"tv","tmdbId":42}}`, "failed"},
+		{"explicit HD", true, `{"id":9,"is4k":false}`, "failed"},
+		{"explicit UHD", false, `{"id":9,"is4k":true}`, "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusCreated)
+				fmt.Fprint(w, tc.response)
+			}))
+			defer srv.Close()
+			resp, err := New().Fulfill(t.Context(), &pluginv1.FulfillRequest{
+				Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}},
+				Qualities:   []*pluginv1.RequestedQuality{{Id: "selected", Is4K: tc.is4k}},
+				Connections: []*pluginv1.RouterConnection{conn(t, "c", srv.URL, true)},
+			})
+			if err != nil || len(resp.GetTargets()) != 1 || resp.Targets[0].Status != tc.want || (resp.Targets[0].ExternalId == "9") != (tc.want == "queued") {
+				t.Fatalf("unexpected movie result %v, %v", resp, err)
+			}
+		})
 	}
 }

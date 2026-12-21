@@ -67,7 +67,7 @@ type Connection struct {
 
 	Mapped            bool // requester_mode == "mapped"
 	RequireMappedUser bool // mapped + can't map -> fail the request (else admin fallback)
-	AutoApprove       bool // grant AUTO_APPROVE(+4K) to mapped users
+	AutoApprove       bool // request AUTO_APPROVE(+4K) when creating an account
 
 	// Servers holds the raw server-selection values, keyed by config key.
 	// Absent or empty means Seerr's default server for that tier.

@@ -13,15 +13,20 @@ const (
 //
 // ServerID is set only when the connection (or a Silo route's override) picks
 // a Radarr/Sonarr server; nil leaves Seerr to use its default server for the
-// tier. It is a pointer because Seerr numbers servers from 0. profileId and
-// rootFolder are not sent: Seerr applies the chosen server's own defaults.
+// tier. It is a pointer because Seerr numbers servers from 0. Profile and folder overrides require an explicit server.
 type CreateRequestBody struct {
-	MediaType string `json:"mediaType"` // "movie" | "tv"
-	MediaID   int    `json:"mediaId"`   // TMDB id
-	Is4K      bool   `json:"is4k"`
-	Seasons   any    `json:"seasons,omitempty"` // "all" for tv; omitted for movie
-	UserID    int    `json:"userId,omitempty"`
-	ServerID  *int   `json:"serverId,omitempty"`
+	MediaType  string `json:"mediaType"` // "movie" | "tv"
+	MediaID    int    `json:"mediaId"`   // TMDB id
+	Is4K       bool   `json:"is4k"`
+	Seasons    any    `json:"seasons,omitempty"` // "all" or []int32 for TV, omitted for movies
+	UserID     int    `json:"userId,omitempty"`
+	ServerID   *int   `json:"serverId,omitempty"`
+	ProfileID  *int   `json:"profileId,omitempty"`
+	RootFolder string `json:"rootFolder,omitempty"`
+
+	// During recovery, prove that a candidate for "all" covers every regular
+	// season. A known request ID can still be polled after new seasons air.
+	RequireWholeSeries bool `json:"-"`
 }
 
 // MediaInfo is the nested media record on a MediaRequest. Seerr tracks the HD
@@ -52,19 +57,35 @@ type DownloadItem struct {
 	DownloadID              string `json:"downloadId"`
 	// Title is the release title. It only tells apart downloads that have no
 	// DownloadID yet, and is never sent to the host.
-	Title string `json:"title"`
+	Title   string `json:"title"`
+	Episode *struct {
+		SeasonNumber *int32 `json:"seasonNumber"`
+	} `json:"episode"`
 }
 
 // MediaRequest is the Seerr request object returned by create/get/list.
 type MediaRequest struct {
-	ID     int       `json:"id"`
-	Status int       `json:"status"` // MediaRequestStatus
-	Is4K   bool      `json:"is4k"`
-	Media  MediaInfo `json:"media"`
+	Message     string `json:"message"` // Seerr can reply to a TV request with only a message.
+	RequestedBy struct {
+		ID int `json:"id"`
+	} `json:"requestedBy"`
+	ID     int  `json:"id"`
+	Status int  `json:"status"` // MediaRequestStatus
+	Is4K   bool `json:"is4k"`
+	// Older create responses may return only an ID. Distinguish that
+	// from an explicit false when checking a requested 4K version.
+	TierOmitted bool      `json:"-"`
+	Media       MediaInfo `json:"media"`
+	Seasons     []struct {
+		SeasonNumber *int32 `json:"seasonNumber"`
+		Status       int    `json:"status"`
+	} `json:"seasons"`
 
 	// A missing/null serverId means Seerr chose its default at submission.
 	// It cannot confirm a later explicit server selection, including server 0.
-	ServerID *int `json:"serverId"`
+	ServerID   *int   `json:"serverId"`
+	ProfileID  *int   `json:"profileId"`
+	RootFolder string `json:"rootFolder"`
 }
 
 // MediaStatus returns the media's status for this request's tier. A 4K-only
@@ -110,28 +131,27 @@ const (
 	StatusRequestCompleted = 5
 )
 
-// MediaStatus values (Overseerr server/constants/media.ts).
+// MediaStatus values (Seerr server/constants/media.ts).
 const (
 	MediaStatusUnknown            = 1
 	MediaStatusPending            = 2
 	MediaStatusProcessing         = 3
 	MediaStatusPartiallyAvailable = 4
 	MediaStatusAvailable          = 5
-	MediaStatusDeleted            = 6
+	MediaStatusBlocklisted        = 6
+	MediaStatusDeleted            = 7
 )
 
 // MapStatus maps a Seerr request's status and its tier's media status
 // (MediaRequest.MediaStatus) onto Silo's target status vocabulary. Order
-// matters: terminal request failures win, then availability, then in-progress,
-// else queued.
+// matters: terminal request failures win, then availability, then queued.
 func MapStatus(requestStatus, mediaStatus int) string {
 	switch {
-	case requestStatus == StatusRequestDeclined || requestStatus == StatusRequestFailed:
+	case requestStatus == StatusRequestDeclined || requestStatus == StatusRequestFailed,
+		mediaStatus == MediaStatusBlocklisted || mediaStatus == MediaStatusDeleted:
 		return "failed"
 	case requestStatus == StatusRequestCompleted || mediaStatus == MediaStatusAvailable:
 		return "completed"
-	case mediaStatus == MediaStatusProcessing || mediaStatus == MediaStatusPartiallyAvailable:
-		return "downloading"
 	default:
 		return "queued"
 	}
