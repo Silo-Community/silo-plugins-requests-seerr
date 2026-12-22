@@ -27,10 +27,18 @@ invalid key.
 
 - Each requested quality becomes one Seerr request: HD → `is4k:false`, 2160p →
   `is4k:true` (skipped when `supports_4k` is off).
-- `series` → Seerr `mediaType: "tv"` with `seasons: "all"`; movies use
-  `mediaType: "movie"`. Media is identified by **TMDB id**.
-- A duplicate (HTTP 409) is treated as already-queued; the plugin recovers the
-  existing Seerr request id so Silo can track it.
+- `series` → Seerr `mediaType: "tv"` with the seasons Silo requested (for
+  example `seasons: [3]`), or `seasons: "all"` when the request names none;
+  movies use `mediaType: "movie"`. Media is identified by **TMDB id**. The
+  manifest declares `supports_seasons`, so Silo may send a request for only the
+  missing seasons of a series; Seerr adds them to what it already tracks.
+- A season-only target follows only its seasons: it completes when those
+  seasons are available in Seerr, and its download progress leaves out Sonarr
+  items for other seasons.
+- A duplicate (HTTP 409, or Seerr's 202 "No seasons available to request") is
+  treated as already-queued; the plugin recovers the existing Seerr request id
+  so Silo can track it. For a season-only request it picks a request that
+  covers one of those seasons.
 - Each target follows its own tier of the Seerr media: HD reads `status`, 4K
   reads `status4k`. A 4K target keeps downloading after the HD copy is
   available.
