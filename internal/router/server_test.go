@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -732,7 +733,8 @@ func TestFulfillMappedCreatesMissingUserWithPermissions(t *testing.T) {
 	srv := newUserCreateStub(t, &createBody, `{"id":99,"email":"new@example.com"}`)
 	defer srv.Close()
 
-	cfg, _ := structpb.NewStruct(map[string]any{"requester_mode": "mapped", "auto_approve": true})
+	// 4K support on the connection grants nothing to a Standard requester.
+	cfg, _ := structpb.NewStruct(map[string]any{"requester_mode": "mapped", "auto_approve": true, "supports_4k": true})
 	mustFulfill(t, srv.URL, cfg, []*pluginv1.RequestedQuality{{Id: "1080p"}})
 
 	if createBody["email"] != "new@example.com" {
@@ -846,5 +848,24 @@ func TestListConfigOptionsAndValidateWithNoServerPicks(t *testing.T) {
 	})
 	if err != nil || len(val.GetFieldErrors()) != 0 || val.GetFormError() != "" {
 		t.Fatalf("want empty validate, got %+v err=%v", val, err)
+	}
+}
+
+func TestRequiredIdentityRejectsUnusableCreationReply(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/user" {
+			t.Errorf("sent request as key owner: %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	cfg, _ := structpb.NewStruct(map[string]any{"requester_mode": "mapped", "require_mapped_user": true})
+	resp, err := New().Fulfill(t.Context(), &pluginv1.FulfillRequest{
+		Request:     &pluginv1.RequestDescriptor{MediaType: "movie", ExternalIds: map[string]string{"tmdb": "42"}, RequesterEmail: "viewer@example.invalid"},
+		Connections: []*pluginv1.RouterConnection{{Id: "one", BaseUrl: srv.URL, ApiKey: "test", Config: cfg}},
+		Qualities:   []*pluginv1.RequestedQuality{{Id: "1080p"}},
+	})
+	if err != nil || len(resp.GetTargets()) > 0 || resp.GetMessage() == "" || strings.Contains(resp.GetMessage(), "@") {
+		t.Fatalf("unexpected mapping result %v, error %v", resp, err)
 	}
 }

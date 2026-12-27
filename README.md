@@ -1,27 +1,44 @@
-# Silo Requests: Seerr
+# Seerr Requests for Silo
 
-A Silo `request_router.v1` plugin that fulfills content requests by submitting
-them to a [Seerr](https://github.com/seerr-team/seerr) (Overseerr/Jellyseerr-
-compatible) instance. Seerr manages its own Sonarr/Radarr; this plugin is a thin
-adapter.
+This plugin connects Silo to [Seerr](https://github.com/seerr-team/seerr),
+including Jellyseerr and Overseerr-compatible servers. Seerr manages its own
+Radarr and Sonarr servers.
 
-## Connection config
+## Choose how to run requests
 
-Each connection carries a Seerr **base URL** + **API key** (host chrome) and one
-plugin setting:
+Update Silo before installing this version. The server must support
+`request_system.v1`. Keep **Silo (built in)** to continue using your existing
+connections and rules through `request_router.v1`.
 
-- **This Seerr handles 4K requests** (`supports_4k`, default off) — enable only
-  if the Seerr instance has a 4K Sonarr/Radarr configured. When off, 2160p
-  requests are not sent to this connection.
+To run requests with Seerr Requests, open **Settings > Requests** and choose
+**Seerr Requests** under **Run requests with**.
 
-## API key requirement
+- To copy your existing setup, select **Import existing settings** when
+  confirming the switch. Import supports one enabled Seerr connection and
+  copies its media types, requester settings, server choices and compatible
+  routing rules. The built-in settings and existing requests stay in place.
+  Keep built-in routing if you need several Seerr instances.
+- To start from scratch, enter the Seerr address and API key under **Plugin
+  settings**. Choose which media types Seerr accepts and enable 4K only if
+  Seerr has 4K servers. Changing the address requires the API key again.
+- To attribute requests to Seerr users by email, allow Silo to share
+  requester email addresses with the plugin. Import leaves email sharing off
+  until you enable it. Without an email address, the plugin pauses the
+  request. If Seerr cannot match or create the account, **Fail the request if
+  the user can't be mapped** controls whether to stop or use the API key
+  owner.
 
-The API key (Settings → General in Seerr) **must belong to a Seerr admin /
-auto-approve user**. Silo is the sole approval authority; requests created via
-the API auto-approve and hand off to Seerr's Sonarr/Radarr immediately. A
-non-admin key would leave requests pending in Seerr (visible as `queued` in Silo
-that never advances). `TestConnection` (`GET /api/v1/auth/me`) surfaces an
-invalid key.
+Silo enforces approvals, limits and 4K permissions. Each request is for a movie
+or an entire series in one version. Clients without a version picker use
+Standard. An approved request waits for a matching file in the requester's
+library before showing as available. Cancelling in Silo leaves orders already
+sent to Seerr in place.
+
+## API key
+
+Use a key from **Settings > General** in Seerr. The key owner needs permission
+to place requests and approve them automatically. If you map accounts, check
+their approval settings in Seerr as well.
 
 ## How requests map
 
@@ -54,21 +71,16 @@ and tier:
   route, it forces Seerr's own choice for that rule.
 - The plugin sends only `serverId`. Seerr applies the chosen server's own
   quality profile, root folder and tags, and its override rules still run.
-- Silo request routes can override these fields per rule. A rule that matches
-  older movies, say, can send its HD tier to one Radarr server and its 4K tier
-  to another, without a second Seerr. Silo's rule editor shows all four fields
-  on every rule: a Movies rule uses only the Radarr fields and a Series rule
-  only the Sonarr ones, so leave the others on Server default. The labels say
-  which media type each field is for.
-- A server id Seerr does not have, or a 4K server picked for HD (or the
-  reverse), fails that target with a message saying which field is wrong.
-  Seerr would otherwise send the request to its default server without saying
-  so. Saving the connection checks the picks when Seerr responds; an
-  unreachable Seerr does not block saving. Optional server lookups share a
-  ten-second budget and return earlier when the caller's deadline is shorter.
-- The plugin's `TestConnection` RPC also checks the picks. Silo's current web
-  **Test** button loads the server choices instead, so its success message
-  does not confirm that the selected ids are valid or Seerr is reachable.
+- Under **Seerr Requests**, the first matching rule to choose a server for
+  each version wins. **No 4K copy** turns off 4K for matching titles. If no
+  rule sets a version, the plugin uses the connection's settings for it.
+- The built-in editor shows all four fields on each rule. Set only the ones
+  for that rule's media type. The Seerr Requests editor shows only the
+  relevant fields.
+- The plugin checks selected server IDs against Seerr before ordering. A
+  missing server or a server for the wrong version stops the order. The
+  Seerr Requests settings also check the connection and active server choices
+  before saving.
 - An existing request is reused only when its stored server id matches an
   explicit selection. A different or unknown destination fails with a message;
   changing a route does not move a request already submitted to Seerr.
@@ -80,9 +92,9 @@ and tier:
 
 ## Download progress
 
-While a request is queued or downloading, the plugin reports how far its
-downloads are: a phase, the bytes left, and the estimated completion time.
-Seerr supplies them on the request's media (`downloadStatus`, or
+The built-in router reports the download phase, bytes left and estimated
+completion time. Seerr Requests shows download progress when the total size
+is known. Seerr supplies these details on the request's media (`downloadStatus`, or
 `downloadStatus4k` for a 4K request). Its Download Sync job refreshes them from
 the Radarr and Sonarr queues, every minute by default.
 

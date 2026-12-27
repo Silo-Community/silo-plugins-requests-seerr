@@ -38,7 +38,8 @@ func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType st
 			Requests []MediaRequest `json:"requests"`
 		} `json:"mediaInfo"`
 	}
-	if err := c.GetJSON(ctx, fmt.Sprintf("/api/v1/%s/%d", mediaType, tmdbID), &details); err == nil {
+	detailErr := c.GetJSON(ctx, fmt.Sprintf("/api/v1/%s/%d", mediaType, tmdbID), &details)
+	if detailErr == nil {
 		// Nested requests can omit their media back-reference. The enclosing
 		// record supplies the identity and the status of each quality tier.
 		for i := range details.MediaInfo.Requests {
@@ -55,6 +56,11 @@ func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType st
 	}
 	if found := selectExistingRequest(page.Results, mediaType, tmdbID, is4k, serverID); found != nil {
 		return found, nil
+	}
+	// A recent page can confirm an order but cannot establish that no
+	// order exists when the full title lookup was unavailable.
+	if detailErr != nil {
+		return nil, detailErr
 	}
 	return nil, ErrNotFound
 }

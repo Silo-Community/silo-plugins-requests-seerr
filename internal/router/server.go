@@ -74,18 +74,18 @@ func resolveRequesterUserID(ctx context.Context, client *httpclient.Client, conn
 	}
 	user, err := seerr.FindUserByEmail(ctx, client, email)
 	if err != nil {
-		log.Printf("seerr: user lookup failed for %q: %v", email, err)
+		log.Print("seerr: user lookup failed")
 		return 0, true
 	}
 	if user != nil {
-		return user.ID, false
+		return user.ID, user.ID <= 0
 	}
 	created, err := seerr.CreateUser(ctx, client, email, userPermissions(conn, requestHas4K))
 	if err != nil {
-		log.Printf("seerr: user create failed for %q: %v", email, err)
+		log.Print("seerr: user creation failed")
 		return 0, true
 	}
-	return created.ID, false
+	return created.ID, created.ID <= 0
 }
 
 // Fulfill submits one Seerr request per requested quality (is4k from the tier),
@@ -113,7 +113,7 @@ func (s *Server) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 		fc := httpclient.New(first.BaseURL, first.APIKey, nil)
 		id, mapFailed := resolveRequesterUserID(ctx, fc, first, d.GetRequesterEmail(), requestHas4K)
 		if mapFailed && first.RequireMappedUser {
-			return &pluginv1.FulfillResponse{Message: fmt.Sprintf("could not map requester %q to a Seerr user", d.GetRequesterEmail())}, nil
+			return &pluginv1.FulfillResponse{Message: "could not map the requester to a Seerr user"}, nil
 		}
 		userID = id
 	}
@@ -179,12 +179,27 @@ func (s *Server) fulfillOne(ctx context.Context, client *httpclient.Client, conn
 	return t
 }
 
+// Recoverable checks a title lookup before attaching an order to a request.
+// Seerr includes its entire history. A completed order only describes a
+// current copy when that same quality is still available.
+func Recoverable(r *seerr.MediaRequest) bool {
+	switch r.Status {
+	case seerr.StatusRequestDeclined, seerr.StatusRequestFailed:
+		return false
+	case seerr.StatusRequestCompleted:
+		return r.MediaStatus() == seerr.MediaStatusAvailable
+	default:
+		// Some compatible servers omit the request status.
+		return true
+	}
+}
+
 // recoverExisting resolves an existing Seerr request id for the title,
 // used when a create returned no usable id (empty body) or 409
 // duplicate. duplicate selects the wording. On no match the target fails with a
 // clear message rather than queuing with a zero external id.
 func recoverExisting(ctx context.Context, client *httpclient.Client, t *pluginv1.FulfillmentTarget, mediaType string, tmdbID int, is4k, duplicate bool, serverID *int) {
-	if found, ferr := seerr.FindExistingRequest(ctx, client, mediaType, tmdbID, is4k, serverID); ferr == nil && found != nil {
+	if found, ferr := seerr.FindExistingRequest(ctx, client, mediaType, tmdbID, is4k, serverID); ferr == nil && found != nil && Recoverable(found) {
 		t.Status = "queued"
 		t.ExternalId = itoa(found.ID)
 		t.ExternalStatus = itoa(found.MediaStatus())

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"testing"
 
 	publicmanifest "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
@@ -15,11 +16,18 @@ func TestEmbeddedManifestLoads(t *testing.T) {
 		t.Fatalf("plugin_id: want silo.requests.seerr got %q", m.GetPluginId())
 	}
 	caps := m.GetCapabilities()
-	if len(caps) != 1 {
-		t.Fatalf("want 1 capability, got %d", len(caps))
+	if len(caps) != 2 {
+		t.Fatalf("want 2 capabilities, got %d", len(caps))
 	}
 	if caps[0].GetType() != "request_router.v1" || caps[0].GetId() != "seerr" {
 		t.Fatalf("capability: want request_router.v1/seerr got %q/%q", caps[0].GetType(), caps[0].GetId())
+	}
+	system := caps[1].GetRequestSystem()
+	if caps[1].GetType() != "request_system.v1" || caps[1].GetId() != "requests" || system.GetRevision() != 1 || !system.GetUsesRequesterEmail() || !system.GetWholeSeriesOnly() || !system.GetSupportsRules() || system.GetImportFromRouter() != "seerr" {
+		t.Fatalf("unexpected request system capability %v", caps[1])
+	}
+	if cfg := m.GetGlobalConfigSchema(); len(cfg) != 1 || cfg[0].GetKey() != "seerr" || !cfg[0].GetCheckBeforeSave() || !slices.Equal(cfg[0].GetDestinationFields(), []string{"url"}) {
+		t.Fatalf("unexpected Seerr settings %v", cfg)
 	}
 	rr := caps[0].GetRequestRouter()
 	if !rr.GetReportsDownloadProgress() {
