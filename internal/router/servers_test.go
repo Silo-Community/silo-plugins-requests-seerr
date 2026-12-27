@@ -464,6 +464,13 @@ func TestFulfillRecoveryKeepsSelectedServer(t *testing.T) {
 				if destination.mixed {
 					requests = append(requests, map[string]any{"id": 92, "status": 2, "is4k": false, "serverId": 0, "media": media})
 				}
+				var seasons []map[string]int
+				if mediaType == "tv" {
+					seasons = []map[string]int{{"seasonNumber": 1}}
+					for _, request := range requests {
+						request["seasons"] = seasons
+					}
+				}
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch {
 					case strings.HasPrefix(r.URL.Path, "/api/v1/service/"):
@@ -481,7 +488,7 @@ func TestFulfillRecoveryKeepsSelectedServer(t *testing.T) {
 							_, _ = w.Write([]byte(`{"message":"already requested"}`))
 						}
 					case r.URL.Path == "/api/v1/"+mediaType+"/42":
-						_ = json.NewEncoder(w).Encode(map[string]any{"mediaInfo": map[string]any{
+						_ = json.NewEncoder(w).Encode(map[string]any{"seasons": seasons, "mediaInfo": map[string]any{
 							"tmdbId": 42, "mediaType": mediaType, "status": 2, "requests": requests,
 						}})
 					case r.URL.Path == "/api/v1/request":

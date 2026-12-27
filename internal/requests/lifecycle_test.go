@@ -568,3 +568,68 @@ func TestCancelAfterProgressChanged(t *testing.T) {
 		t.Fatal("cancelled twice")
 	}
 }
+
+func TestWholeSeriesRecoveryRequiresAllRegularSeasons(t *testing.T) {
+	const catalog = `[{"seasonNumber":0},{"seasonNumber":1},{"seasonNumber":2}]`
+	const all = `[{"seasonNumber":2},{"seasonNumber":1}]`
+	const partial = `[{"seasonNumber":1}]`
+	for _, tc := range []struct {
+		name                     string
+		status                   int
+		catalog, ordered, wantID string
+	}{
+		{"lost reply", http.StatusBadGateway, catalog, partial, ""},
+		{"duplicate", http.StatusConflict, catalog, partial, ""},
+		{"missing order seasons", http.StatusCreated, catalog, "null", ""},
+		{"missing catalog", http.StatusBadGateway, "null", all, ""},
+		{"all except specials", http.StatusBadGateway, catalog, all, "321"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/request":
+					posts.Add(1)
+					w.WriteHeader(tc.status)
+				case "/api/v1/tv/42":
+					fmt.Fprintf(w, `{"seasons":%s,"mediaInfo":{"mediaType":"tv","tmdbId":42,"requests":[{"id":321,"status":2,"seasons":%s}]}}`, tc.catalog, tc.ordered)
+				case "/api/v1/request/321":
+					fmt.Fprint(w, `{"id":321,"status":2}`)
+				default:
+					t.Errorf("unexpected call to %s", r.URL.Path)
+				}
+			}))
+			defer api.Close()
+			h := &testHost{t: t, approval: v1.RequestApproval_REQUEST_APPROVAL_NOT_NEEDED}
+			s := h.server(api.URL, false)
+			h.act(s, newAction("series"))
+			h.event(s, dueEvent(""))
+			h.event(s, dueEvent(""))
+			o, err := readOrder(h.record)
+			if err != nil || posts.Load() != 1 || o.ExternalID != tc.wantID || (h.record.Phase == attention) != (tc.wantID == "") {
+				t.Fatalf("got id %q, phase %s, submissions %d, err %v", o.ExternalID, h.record.Phase, posts.Load(), err)
+			}
+		})
+	}
+}
+
+func TestUnairedSeriesNeedsAllDatedEpisodes(t *testing.T) {
+	episodes := []*v1.LibraryEpisodeFacts{
+		{Number: 1, AirDate: "2999-01-01", Files: []*v1.LibraryFileFacts{{Height: 1080}}},
+		{Number: 2, AirDate: "2999-01-08"},
+		{Number: 3},
+	}
+	facts := &v1.LibraryTitleFacts{Seasons: []*v1.LibrarySeasonFacts{{Number: 1, Episodes: episodes}}}
+	if available(facts, "series", false, false) {
+		t.Fatal("one early file marked the series available")
+	}
+	episodes[1].Files = episodes[0].Files
+	if !available(facts, "series", false, false) {
+		t.Fatal("all dated episodes are present")
+	}
+	episodes[0].AirDate = "2020-01-01"
+	episodes[1].Files = nil
+	if !available(facts, "series", false, false) {
+		t.Fatal("upcoming episodes blocked an aired series")
+	}
+}

@@ -3,6 +3,7 @@ package seerr
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 )
@@ -33,6 +34,7 @@ func GetRequest(ctx context.Context, c *httpclient.Client, id int) (*MediaReques
 // cannot establish which server the request was sent to.
 func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType string, tmdbID int, is4k bool, serverID *int) (*MediaRequest, error) {
 	var details struct {
+		Seasons   []season `json:"seasons"`
 		MediaInfo struct {
 			MediaInfo
 			Requests []MediaRequest `json:"requests"`
@@ -46,6 +48,7 @@ func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType st
 			details.MediaInfo.Requests[i].Media = details.MediaInfo.MediaInfo
 		}
 		if found := selectExistingRequest(details.MediaInfo.Requests, mediaType, tmdbID, is4k, serverID); found != nil {
+			found.CoversSeries = coversSeries(details.Seasons, found.Seasons)
 			return found, nil
 		}
 	}
@@ -63,6 +66,22 @@ func FindExistingRequest(ctx context.Context, c *httpclient.Client, mediaType st
 		return nil, detailErr
 	}
 	return nil, ErrNotFound
+}
+
+// Missing season data is inconclusive. Keep the matching order visible to
+// callers so a retry cannot mistake an uncertain match for a missing order.
+func coversSeries(catalog, ordered []season) bool {
+	regular := false
+	for _, s := range catalog {
+		if s.Number <= 0 {
+			continue
+		}
+		regular = true
+		if !slices.Contains(ordered, s) {
+			return false
+		}
+	}
+	return regular
 }
 
 func selectExistingRequest(requests []MediaRequest, mediaType string, tmdbID int, is4k bool, serverID *int) *MediaRequest {

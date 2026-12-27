@@ -203,13 +203,13 @@ func TestFulfillRecoversRequestOutsideRecentPage(t *testing.T) {
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/"+apiType+"/42":
 							// Detail responses contain every request for the title. The
 							// request entries can omit the enclosing media and be unordered.
-							fmt.Fprintf(w, `{"mediaInfo":{"tmdbId":42,"mediaType":%q,"status":5,"status4k":3,"requests":[
+							fmt.Fprintf(w, `{"seasons":[{"seasonNumber":1},{"seasonNumber":2}],"mediaInfo":{"tmdbId":42,"mediaType":%q,"status":5,"status4k":3,"requests":[
 								{"id":900,"status":3,"is4k":%t},
 								{"id":901,"status":4,"is4k":%t},
 								{"id":902,"status":5,"is4k":%t},
 								{"id":0,"status":2,"is4k":%t},
 								{"id":17,"status":2,"is4k":%t},
-								{"id":18,"status":2,"is4k":%t},
+								{"id":18,"status":2,"is4k":%t,"seasons":[{"seasonNumber":1},{"seasonNumber":2}]},
 								{"id":1000,"status":2,"is4k":%t}
 							]}}`, apiType, is4k, is4k, is4k, is4k, is4k, is4k, !is4k)
 						case r.Method == http.MethodGet && r.URL.Path == "/api/v1/request":

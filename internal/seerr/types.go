@@ -55,12 +55,20 @@ type DownloadItem struct {
 	Title string `json:"title"`
 }
 
+type season struct {
+	Number int `json:"seasonNumber"`
+}
+
 // MediaRequest is the Seerr request object returned by create/get/list.
 type MediaRequest struct {
-	ID     int       `json:"id"`
-	Status int       `json:"status"` // MediaRequestStatus
-	Is4K   bool      `json:"is4k"`
-	Media  MediaInfo `json:"media"`
+	ID      int       `json:"id"`
+	Status  int       `json:"status"` // MediaRequestStatus
+	Is4K    bool      `json:"is4k"`
+	Media   MediaInfo `json:"media"`
+	Seasons []season  `json:"seasons"`
+
+	// Only the title detail response can establish whole-series coverage.
+	CoversSeries bool `json:"-"`
 
 	// A missing/null serverId means Seerr chose its default at submission.
 	// It cannot confirm a later explicit server selection, including server 0.

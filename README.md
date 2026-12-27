@@ -38,7 +38,9 @@ sent to Seerr in place.
 
 Use a key from **Settings > General** in Seerr. The key owner needs permission
 to place requests and approve them automatically. If you map accounts, check
-their approval settings in Seerr as well.
+their approval settings in Seerr as well. The plugin does not change
+permissions on existing Seerr accounts, so check mapped users' 4K permissions
+in Seerr if your Seerr server restricts 4K requests.
 
 ## How requests map
 
@@ -46,8 +48,11 @@ their approval settings in Seerr as well.
   `is4k:true` (skipped when `supports_4k` is off).
 - `series` → Seerr `mediaType: "tv"` with `seasons: "all"`; movies use
   `mediaType: "movie"`. Media is identified by **TMDB id**.
-- A duplicate (HTTP 409) is treated as already-queued; the plugin recovers the
-  existing Seerr request id so Silo can track it.
+- On a duplicate (HTTP 409), lost response, or response without an id, the
+  plugin tracks an existing Seerr request id only when it matches the full
+  request, including every known regular season for a series. If a series
+  order is partial or unclear, Seerr Requests pauses for an administrator and
+  the built-in router stops without adopting it.
 - Each target follows its own tier of the Seerr media: HD reads `status`, 4K
   reads `status4k`. A 4K target keeps downloading after the HD copy is
   available.

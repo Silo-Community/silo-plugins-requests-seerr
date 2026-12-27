@@ -183,6 +183,9 @@ func (s *Server) fulfillOne(ctx context.Context, client *httpclient.Client, conn
 // Seerr includes its entire history. A completed order only describes a
 // current copy when that same quality is still available.
 func Recoverable(r *seerr.MediaRequest) bool {
+	if r.Media.MediaType == "tv" && !r.CoversSeries {
+		return false
+	}
 	switch r.Status {
 	case seerr.StatusRequestDeclined, seerr.StatusRequestFailed:
 		return false

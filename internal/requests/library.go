@@ -24,22 +24,30 @@ func hasCopy(facts *v1.LibraryTitleFacts, media string, uhd, anyResolution bool)
 	return false
 }
 
-// Seerr asks for all regular seasons. An unaired episode does not hold up
-// availability, but a single downloaded episode cannot satisfy a whole series.
+// Require all aired episodes, or all dated episodes before the series premieres.
 func available(facts *v1.LibraryTitleFacts, media string, uhd, anyResolution bool) bool {
 	if !hasCopy(facts, media, uhd, anyResolution) {
 		return false
 	}
+	aired, missingFuture := false, false
 	today := time.Now().UTC().Format(time.DateOnly)
 	for _, season := range facts.GetSeasons() {
 		if season.GetNumber() <= 0 {
 			continue
 		}
 		for _, ep := range season.GetEpisodes() {
-			if date := ep.GetAirDate(); date != "" && date <= today && !fits(ep.GetFiles(), uhd, anyResolution) {
-				return false
+			switch date := ep.GetAirDate(); {
+			case date == "":
+				continue
+			case date > today:
+				missingFuture = missingFuture || !fits(ep.GetFiles(), uhd, anyResolution)
+			default:
+				aired = true
+				if !fits(ep.GetFiles(), uhd, anyResolution) {
+					return false
+				}
 			}
 		}
 	}
-	return true
+	return aired || !missingFuture
 }
