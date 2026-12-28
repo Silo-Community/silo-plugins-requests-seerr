@@ -4,10 +4,8 @@ import (
 	"context"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
-	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/router"
 	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/seerr"
 	v1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
@@ -29,13 +27,40 @@ func (s *settings) choices(ctx context.Context) map[string]*v1.ConfigOptionList 
 	if !s.ready() {
 		return nil
 	}
-	options, _ := router.New().ListConfigOptions(ctx, &v1.ListConfigOptionsRequest{Connection: s.connection(slot)})
-	for key, list := range options.GetOptionsByField() {
-		if strings.Contains(key, "_4k_") {
-			list.Options = append(list.Options, &v1.ConfigOption{Value: skip4K, Label: "No 4K copy"})
+	// Optional lookups must leave enough time for the form to reach Silo.
+	budget := 10 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)/2)
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	out := map[string]*v1.ConfigOptionList{}
+	client := httpclient.New(s.address, s.apiKey, nil)
+	for _, media := range s.mediaTypes() {
+		servers, err := seerr.ListServers(ctx, client, serviceKind(media))
+		if err != nil {
+			continue
+		}
+		for _, uhd := range []bool{false, true} {
+			def := &v1.ConfigOption{Value: seerrDefault, Label: serverLabel(seerrDefault)}
+			opts := []*v1.ConfigOption{def}
+			for _, server := range servers {
+				if server.Is4K != uhd {
+					continue
+				}
+				if server.IsDefault {
+					def.Label += " (" + server.Name + ")"
+				}
+				opts = append(opts, &v1.ConfigOption{Value: strconv.Itoa(server.ID), Label: server.Name})
+			}
+			if uhd {
+				opts = append(opts, &v1.ConfigOption{Value: skip4K, Label: serverLabel(skip4K)})
+			}
+			out[serverKey(media, uhd)] = &v1.ConfigOptionList{Options: opts}
 		}
 	}
-	return options.GetOptionsByField()
+	return out
 }
 
 func (Checks) TestConfiguration(ctx context.Context, req *v1.TestConfigurationRequest) (*v1.TestConfigurationResponse, error) {

@@ -3,10 +3,11 @@ package requests
 import (
 	"context"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
+	"strings"
 
-	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/router"
 	v1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"google.golang.org/protobuf/types/known/structpb"
 )
@@ -15,10 +16,10 @@ import (
 // credentials to the connection ID and checks the proposed configuration.
 func (*Server) PlanImport(_ context.Context, req *v1.PlanRequestImportRequest) (*v1.PlanRequestImportResponse, error) {
 	refuse := func(problem string) (*v1.PlanRequestImportResponse, error) {
-		return &v1.PlanRequestImportResponse{Problem: problem}, nil
+		return &v1.PlanRequestImportResponse{Problem: problem + " Enter the Seerr settings manually."}, nil
 	}
 	if len(req.GetConnections()) != 1 || req.Connections[0].GetId() == "" {
-		return refuse("Import requires one enabled Seerr connection. Keep built-in routing to use several Seerr instances.")
+		return refuse("Import requires one enabled Seerr connection.")
 	}
 	source := req.Connections[0]
 	media := source.GetSupportedMediaTypes()
@@ -38,14 +39,14 @@ func (*Server) PlanImport(_ context.Context, req *v1.PlanRequestImportRequest) (
 	}
 	if mode := original["requester_mode"]; mode != nil && mode != "" {
 		if mode != "admin" && mode != "mapped" {
-			return refuse("Check the requester setting on the Seerr connection.")
+			return refuse("The saved Seerr requester setting cannot be imported.")
 		}
 		config["requester_mode"] = mode
 	}
 	for _, key := range serverKeys {
 		value, ok := legacyPick(original, key)
 		if !ok {
-			return refuse("Check the Radarr and Sonarr servers on the Seerr connection.")
+			return refuse("The saved Radarr or Sonarr server setting on the Seerr connection cannot be imported.")
 		}
 		config[key] = value
 	}
@@ -58,11 +59,11 @@ func (*Server) PlanImport(_ context.Context, req *v1.PlanRequestImportRequest) (
 	for _, r := range req.GetRoutes() {
 		kind := r.GetMediaType()
 		if (kind != "movie" && kind != "series") || (len(media) > 0 && !slices.Contains(media, kind)) {
-			return refuse("Check that Seerr accepts the media type for each routing rule.")
+			return refuse("A saved routing rule uses a media type this Seerr connection does not accept.")
 		}
 		if r.GetFallback() {
 			if fallback[kind] || r.GetHd().GetConnectionId() == "" {
-				return refuse("Choose Seerr for the Standard version in Everything else.")
+				return refuse("The saved Everything else rule does not use Seerr for the Standard version and cannot be imported.")
 			}
 			fallback[kind] = true
 		}
@@ -77,19 +78,19 @@ func (*Server) PlanImport(_ context.Context, req *v1.PlanRequestImportRequest) (
 				continue
 			}
 			if dest.GetConnectionId() != source.GetId() || (uhd && (r.GetSkipUhd() || config["supports_4k"] != true)) {
-				return refuse("Check that every rule targets this Seerr connection and uses a version it supports.")
+				return refuse("A saved routing rule targets another server or an unsupported version and cannot be imported.")
 			}
 			overrides := dest.GetOverrides().AsMap()
 			for field := range overrides {
 				if !slices.Contains(serverKeys, field) {
-					return refuse("A routing rule changes settings other than Radarr or Sonarr servers. Check its overrides.")
+					return refuse("A saved routing rule changes settings other than Radarr or Sonarr servers and cannot be imported.")
 				}
 			}
 			values[key] = base[key]
 			if _, exists := overrides[key]; exists {
 				value, ok := legacyPick(overrides, key)
 				if !ok {
-					return refuse("Check the Radarr and Sonarr servers in the Seerr routing rules.")
+					return refuse("A saved routing rule has an invalid Radarr or Sonarr server setting and cannot be imported.")
 				}
 				values[key] = value
 			}
@@ -98,7 +99,7 @@ func (*Server) PlanImport(_ context.Context, req *v1.PlanRequestImportRequest) (
 			maps.Copy(config, values)
 		} else {
 			if len(values) == 0 {
-				return refuse("Choose Seerr or skip 4K in each routing rule.")
+				return refuse("A saved routing rule has no Seerr destination or 4K choice and cannot be imported.")
 			}
 			fields, _ := structpb.NewStruct(values)
 			out.Rules = append(out.Rules, &v1.ImportedRule{RouteId: r.GetId(), Values: fields})
@@ -106,7 +107,7 @@ func (*Server) PlanImport(_ context.Context, req *v1.PlanRequestImportRequest) (
 	}
 	for _, r := range req.GetRoutes() {
 		if !fallback[r.GetMediaType()] {
-			return refuse("Choose Seerr for Everything else before importing.")
+			return refuse("The saved routing rules are missing Seerr in Everything else and cannot be imported.")
 		}
 	}
 	fields, _ := structpb.NewStruct(config)
@@ -118,12 +119,21 @@ var serverKeys = []string{"radarr_server_id", "radarr_4k_server_id", "sonarr_ser
 
 // Older connections may use numeric IDs, including zero.
 func legacyPick(values map[string]any, key string) (string, bool) {
-	id, err := (router.Connection{Servers: values}).ServerID(key)
-	if err != nil {
-		return "", false
-	}
-	if id == nil {
+	switch v := values[key].(type) {
+	case nil:
 		return seerrDefault, true
+	case string:
+		v = strings.TrimSpace(v)
+		if v == "" || strings.EqualFold(v, seerrDefault) {
+			return seerrDefault, true
+		}
+		if id, err := strconv.Atoi(v); err == nil && id >= 0 {
+			return strconv.Itoa(id), true
+		}
+	case float64:
+		if v >= 0 && v <= math.MaxInt32 && v == math.Trunc(v) {
+			return strconv.Itoa(int(v)), true
+		}
 	}
-	return strconv.Itoa(*id), true
+	return "", false
 }

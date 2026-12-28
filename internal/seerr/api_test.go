@@ -52,7 +52,7 @@ func TestFindExistingRequestFallsBackToRecentRequests(t *testing.T) {
 		{name: "wrong tier", detail: `{"mediaInfo":{"tmdbId":42,"mediaType":"movie","requests":[{"id":3,"is4k":false}]}}`},
 		{name: "wrong media", detail: `{"mediaInfo":{"tmdbId":99,"mediaType":"tv","requests":[{"id":3,"is4k":true}]}}`},
 		{name: "invalid id", detail: `{"mediaInfo":{"tmdbId":42,"mediaType":"movie","requests":[{"id":0,"is4k":true}]}}`},
-		{name: "no valid request", detail: `{}`, noMatching: true},
+		{name: "no media record", detail: `{"id":42}`, noMatching: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

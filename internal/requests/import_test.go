@@ -59,12 +59,12 @@ func TestImportResolvesEachTierBeforeReplacingDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := server.settings.Load()
-	if c, _ := cfg.route("series", false, nil); c != nil {
+	if c, _ := cfg.route("series", false, nil); c != "" {
 		t.Fatal("added unsupported series")
 	}
-	fields := cfg.connection(slot).Config.GetFields()
-	if fields["api_key"] != nil || fields["requester_mode"].GetStringValue() != "mapped" ||
-		!fields["require_mapped_user"].GetBoolValue() || fields["auto_approve"].GetBoolValue() {
+	fields := cfg.config
+	if fields["api_key"] != nil || fields["requester_mode"] != "mapped" ||
+		fields["require_mapped_user"] != true || fields["auto_approve"] != false {
 		t.Fatal("changed requester mapping or copied a credential into config")
 	}
 	var rules []*v1.RequestRule
@@ -81,7 +81,7 @@ func TestImportResolvesEachTierBeforeReplacingDefaults(t *testing.T) {
 		{true, rules[1:], ""}, {false, rules[1:], "2"},
 	} {
 		c, err := cfg.route("movie", tc.uhd, tc.rules)
-		if err != nil || (c == nil) != (tc.want == "") || c.GetConfig().GetFields()[serverKey("movie", tc.uhd)].GetStringValue() != tc.want {
+		if err != nil || c != tc.want {
 			t.Fatalf("tier %+v did not match", tc)
 		}
 	}

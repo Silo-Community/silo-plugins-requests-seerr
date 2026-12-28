@@ -50,11 +50,19 @@ func (s *Server) Act(ctx context.Context, req *v1.RequestActionRequest) (*v1.Req
 		// A previous attempt may have reached Seerr. In that case a retry
 		// must look on the original server, even after a rule change.
 		if o.ExternalID == "" {
-			c, err := s.settings.Load().route(r.GetTitle().GetMediaType(), is4K(r), req.GetRules())
-			if !o.Attempted && (err != nil || c == nil) {
-				return noRoute(), nil
+			cfg := s.settings.Load()
+			server, err := cfg.route(r.GetTitle().GetMediaType(), is4K(r), req.GetRules())
+			if !o.Attempted {
+				if err != nil || server == "" {
+					return noRoute(), nil
+				}
+				o.Endpoint, o.ServerID = cfg.endpoint(), server
+			} else {
+				o.RetryServerID = ""
+				if cfg.endpoint() == o.Endpoint {
+					o.RetryServerID = server
+				}
 			}
-			o.target(r, c)
 		}
 		r.Phase, r.Label, r.Reason, r.DueAt = waiting, "", "", timestamppb.Now()
 	case decline:
@@ -87,7 +95,7 @@ func (s *Server) createRequest(ctx context.Context, host Host, req *v1.RequestAc
 	cfg := s.settings.Load()
 	viewer := req.GetViewer()
 	standard, err := cfg.route(media, false, req.GetRules())
-	if err != nil || standard == nil {
+	if err != nil || standard == "" {
 		return noRoute(), nil
 	}
 	uhd, err := cfg.route(media, true, req.GetRules())
@@ -95,7 +103,7 @@ func (s *Server) createRequest(ctx context.Context, host Host, req *v1.RequestAc
 		return noRoute(), nil
 	}
 	anyResolution := !cfg.offers4K()
-	with4K := uhd != nil && grantLevel(viewer, requestsystem.Permission4K) >= v1.RequestPermissionLevel_REQUEST_PERMISSION_LEVEL_APPROVAL
+	with4K := uhd != "" && grantLevel(viewer, requestsystem.Permission4K) >= v1.RequestPermissionLevel_REQUEST_PERMISSION_LEVEL_APPROVAL
 	choice := req.GetValues().GetFields()["version"]
 	facts, err := host.LibraryFactsFor(ctx, viewer.GetAccountId(), viewer.GetProfileId(), []*v1.RequestTitle{title})
 	if err != nil {
@@ -134,7 +142,7 @@ func (s *Server) createRequest(ctx context.Context, host Host, req *v1.RequestAc
 		return refuseAction("invalid_version", "Choose a version."), nil
 	}
 	version := "standard"
-	c := standard
+	server := standard
 	r := &v1.RequestRecord{Title: title, Phase: waiting, DueAt: timestamppb.Now(), Detail: "Standard"}
 	const approval = v1.RequestPermissionLevel_REQUEST_PERMISSION_LEVEL_APPROVAL
 	needsApproval := grantLevel(viewer, requestsystem.PermissionRequest) == approval
@@ -142,7 +150,7 @@ func (s *Server) createRequest(ctx context.Context, host Host, req *v1.RequestAc
 		if !with4K {
 			return refuseAction("not_allowed", "4K is unavailable for this request."), nil
 		}
-		c, version, r.Detail = uhd, "4k", "4K"
+		server, version, r.Detail = uhd, "4k", "4K"
 		r.Permissions = []string{requestsystem.Permission4K}
 		needsApproval = needsApproval || grantLevel(viewer, requestsystem.Permission4K) == approval
 	}
@@ -150,8 +158,7 @@ func (s *Server) createRequest(ctx context.Context, host Host, req *v1.RequestAc
 		return alreadyAvailable(), nil
 	}
 	r.UniqueKeys = []string{media + ":tmdb:" + strconv.Itoa(id) + ":" + version}
-	o := order{Watchlist: req.GetOrigin() == "watchlist", AnyResolution: anyResolution}
-	o.target(r, c)
+	o := order{Endpoint: cfg.endpoint(), ServerID: server, Watchlist: req.GetOrigin() == "watchlist", AnyResolution: anyResolution}
 	return o.saveAction(ctx, host, req, r, needsApproval)
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,10 +14,8 @@ import (
 	v1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/httpclient"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/requestsystem"
-	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/router"
 	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/seerr"
 )
 
@@ -178,29 +177,39 @@ func (o order) advance(ctx context.Context, h Host, cfg *settings, r *v1.Request
 
 func (o order) dispatch(ctx context.Context, h Host, cfg *settings, r *v1.RequestRecord, email string) error {
 	media := r.Title.GetMediaType()
-	c := cfg.connection(o.Connection)
-	if c == nil || endpoint(c) != o.Endpoint {
+	if !cfg.ready() || cfg.endpoint() != o.Endpoint {
 		return o.pause(ctx, h, r, checkRequest)
 	}
+	client := httpclient.New(cfg.address, cfg.apiKey, nil)
 	if o.ExternalID != "" {
-		return o.poll(ctx, h, r, c)
+		return o.poll(ctx, h, r, client)
 	}
 	if !slices.Contains(cfg.mediaTypes(), media) || is4K(r) && !cfg.offers4K() {
 		return o.pause(ctx, h, r, checkRequest)
+	}
+	tmdb, err := strconv.Atoi(r.Title.GetExternalIds()["tmdb"])
+	if err != nil || tmdb <= 0 {
+		return o.pause(ctx, h, r, checkRequest)
+	}
+	body := seerr.CreateRequestBody{MediaType: media, MediaID: tmdb, Is4K: is4K(r)}
+	if media == requestsystem.MediaSeries {
+		body.MediaType, body.Seasons = "tv", "all"
 	}
 	intent := o
 	if o.Attempted {
 		// An earlier worker may have crashed after Seerr accepted the request.
 		// Only an explicit retry can resubmit after a negative lookup.
-		existing, err := lookup(ctx, r, c)
+		probe, stop := context.WithTimeout(ctx, 10*time.Second)
+		existing, err := seerr.FindExistingRequest(probe, client, body.MediaType, tmdb, body.Is4K, o.serverID())
+		stop()
 		switch {
-		case existing != nil && (!o.matchesServer(existing) || !router.Recoverable(existing)):
+		case existing != nil && !o.canRecover(existing):
 			// History alone cannot establish whether the new order was
 			// accepted. Even a retry must first resolve that uncertainty.
 			return o.pause(ctx, h, r, "Ask an administrator to check the previous request on the server before trying again.")
 		case existing != nil:
 			o.ExternalID = strconv.Itoa(existing.ID)
-			return o.poll(ctx, h, r, c)
+			return o.poll(ctx, h, r, client)
 		case !errors.Is(err, seerr.ErrNotFound):
 			r.Label, r.DueAt = "Waiting for server", nextCheck(time.Minute)
 			return o.save(ctx, h, r)
@@ -210,13 +219,13 @@ func (o order) dispatch(ctx context.Context, h Host, cfg *settings, r *v1.Reques
 			intent.ServerID, intent.RetryServerID = o.RetryServerID, ""
 		}
 	}
-	if cfg.config["requester_mode"] == "mapped" && strings.TrimSpace(email) == "" {
+	mapped := cfg.config["requester_mode"] == "mapped"
+	if mapped && strings.TrimSpace(email) == "" {
 		return o.pause(ctx, h, r, "Ask an administrator to check that this account has an email address and that Silo can share it.")
 	}
 	// Silo checks permissions and approval on this transition. Persist the
 	// recovery target before any write, including creation of a mapped user.
 	r.Phase, r.Label, r.DueAt = working, "Submitting", nextCheck(time.Minute)
-	c.Config.Fields[serverKey(media, is4K(r))] = structpb.NewStringValue(intent.ServerID)
 	intent.Attempted = true
 	saved, p, err := intent.commit(ctx, h, r, false, "")
 	if err != nil {
@@ -241,21 +250,32 @@ func (o order) dispatch(ctx context.Context, h Host, cfg *settings, r *v1.Reques
 	}
 	call, stop := context.WithTimeout(ctx, 25*time.Second)
 	defer stop()
-	resp, err := router.New().Fulfill(call, &v1.FulfillRequest{
-		Request:     &v1.RequestDescriptor{MediaType: media, ExternalIds: r.Title.GetExternalIds(), RequesterEmail: email},
-		Connections: []*v1.RouterConnection{c},
-		Qualities:   []*v1.RequestedQuality{{Id: r.Detail, Is4K: is4K(r)}},
-	})
-	if err == nil && len(resp.GetTargets()) == 0 {
-		// A required account mapping failed before any media submission.
-		// Do not adopt an unrelated order for that title on recovery.
-		return o.pause(ctx, h, saved, checkRequest)
+	// Seerr may silently substitute its default if a chosen server is gone.
+	// A failed check or mapping cannot have placed a media order.
+	body.ServerID = intent.serverID()
+	if body.ServerID != nil {
+		servers, err := seerr.ListServers(call, client, serviceKind(media))
+		if err != nil || !slices.ContainsFunc(servers, func(s seerr.Server) bool {
+			return s.ID == *body.ServerID && s.Is4K == body.Is4K
+		}) {
+			intent.Attempted = false
+			return intent.pause(ctx, h, saved, checkRequest)
+		}
 	}
-	if err != nil || len(resp.GetTargets()) != 1 || resp.GetTargets()[0].GetExternalId() == "" {
-		// Leave the intent due. Never persist or display a remote error body.
+	if mapped {
+		body.UserID = seerr.RequesterID(call, client, email, body.Is4K, cfg.config["auto_approve"] == true)
+		if body.UserID == 0 && cfg.config["require_mapped_user"] == true {
+			intent.Attempted = false
+			return intent.pause(ctx, h, saved, checkRequest)
+		}
+	}
+	created, err := seerr.CreateRequest(call, client, body)
+	if err != nil || created.ID <= 0 {
+		// A conflict, empty reply or lost response all take the same recovery
+		// path on the next due event. Never save a remote error body.
 		return nil
 	}
-	intent.ExternalID = resp.GetTargets()[0].GetExternalId()
+	intent.ExternalID = strconv.Itoa(created.ID)
 	saved.Label, saved.DueAt = "Queued", nextCheck(time.Minute)
 	return intent.save(ctx, h, saved)
 }
@@ -269,50 +289,61 @@ func (o order) pause(ctx context.Context, h Host, r *v1.RequestRecord, reason st
 	return o.save(ctx, h, r)
 }
 
-func (o order) matchesServer(existing *seerr.MediaRequest) bool {
-	return o.ServerID == seerrDefault || existing.ServerID != nil && strconv.Itoa(*existing.ServerID) == o.ServerID
-}
-
-// Check the destination after lookup. Filtering out an order with a missing
-// or different server ID here would turn uncertainty into permission to write.
-func lookup(ctx context.Context, r *v1.RequestRecord, c *v1.RouterConnection) (*seerr.MediaRequest, error) {
-	ctx, stop := context.WithTimeout(ctx, 10*time.Second)
-	defer stop()
-	media := r.Title.GetMediaType()
-	if media == requestsystem.MediaSeries {
-		media = "tv"
+// Server IDs are validated when an order is created and on every read.
+func (o order) serverID() *int {
+	if o.ServerID == seerrDefault {
+		return nil
 	}
-	tmdb, _ := strconv.Atoi(r.Title.GetExternalIds()["tmdb"])
-	return seerr.FindExistingRequest(ctx, httpclient.New(c.BaseUrl, c.ApiKey, nil), media, tmdb, is4K(r), nil)
+	id, _ := strconv.Atoi(o.ServerID)
+	return &id
 }
 
-func (o order) poll(ctx context.Context, h Host, r *v1.RequestRecord, c *v1.RouterConnection) error {
+func (o order) canRecover(existing *seerr.MediaRequest) bool {
+	if o.ServerID != seerrDefault && (existing.ServerID == nil || strconv.Itoa(*existing.ServerID) != o.ServerID) {
+		return false
+	}
+	if existing.Media.MediaType == "tv" && !existing.CoversSeries {
+		return false
+	}
+	switch existing.Status {
+	case seerr.StatusRequestDeclined, seerr.StatusRequestFailed:
+		return false
+	case seerr.StatusRequestCompleted:
+		return existing.MediaStatus() == seerr.MediaStatusAvailable
+	default:
+		// Some compatible servers omit the request status.
+		return true
+	}
+}
+
+func (o order) poll(ctx context.Context, h Host, r *v1.RequestRecord, client *httpclient.Client) error {
+	id, err := strconv.Atoi(o.ExternalID)
+	if err != nil || id <= 0 {
+		return o.pause(ctx, h, r, checkRequest)
+	}
 	call, stop := context.WithTimeout(ctx, 10*time.Second)
 	defer stop()
-	resp, err := router.New().CheckStatus(call, &v1.CheckStatusRequest{
-		Connections: []*v1.RouterConnection{c},
-		Targets:     []*v1.TargetRef{{ConnectionId: c.Id, ExternalId: o.ExternalID, Quality: r.Detail}},
-	})
-	if err != nil {
-		return err
-	}
+	current, err := seerr.GetRequest(call, client, id)
 	r.Phase, r.Label, r.Parts, r.DueAt = working, "Waiting for server", nil, nextCheck(time.Minute)
-	if len(resp.GetStatuses()) == 1 {
-		t := resp.GetStatuses()[0]
-		switch t.GetStatus() {
-		case "failed":
+	if err != nil {
+		if status, ok := errors.AsType[*httpclient.StatusError](err); ok && status.StatusCode == http.StatusNotFound {
 			r.Phase, r.Label, r.DueAt = ended, "Request failed", nil
-		case "completed":
-			// Only a library scan can establish availability for this profile.
-			r.Label, r.DueAt = "Waiting for library", nextCheck(5*time.Minute)
-		case "queued":
-			r.Label = "Queued"
-		case "downloading":
-			r.Label = "Downloading"
 		}
-		if progress := t.GetProgress(); progress.GetBytesTotal() > 0 {
-			r.Parts = []*v1.RequestPart{{Label: r.Detail, Phase: working, Done: progress.GetBytesTotal() - progress.GetBytesLeft(), Total: progress.GetBytesTotal()}}
-		}
+		return o.save(ctx, h, r)
+	}
+	switch seerr.MapStatus(current.Status, current.MediaStatus()) {
+	case "failed":
+		r.Phase, r.Label, r.DueAt = ended, "Request failed", nil
+	case "completed":
+		// Only a library scan can establish availability for this profile.
+		r.Label, r.DueAt = "Waiting for library", nextCheck(5*time.Minute)
+	case "queued":
+		r.Label = "Queued"
+	case "downloading":
+		r.Label = "Downloading"
+	}
+	if done, total := current.DownloadProgress(); total > 0 {
+		r.Parts = []*v1.RequestPart{{Label: r.Detail, Phase: working, Done: done, Total: total}}
 	}
 	return o.save(ctx, h, r)
 }

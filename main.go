@@ -1,5 +1,4 @@
-// Command silo-plugins-requests-seerr can run Silo's requests or fulfill
-// approved requests for Silo's built-in system.
+// Command silo-plugins-requests-seerr runs Silo requests with Seerr.
 package main
 
 import (
@@ -8,7 +7,6 @@ import (
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
 
 	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/requests"
-	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/router"
 )
 
 var version string
@@ -23,7 +21,7 @@ func main() {
 		}
 		return nil
 	})
-	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{RequestRouter: router.New()},
+	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{},
 		runtime.WithRequestSystem(system), runtime.WithRequestRules(system), runtime.WithRequestImport(system),
 		runtime.WithConfigure(system.Configure), runtime.WithConfigurationChecks(requests.Checks{}))
 }

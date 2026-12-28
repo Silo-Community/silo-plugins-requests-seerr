@@ -42,3 +42,26 @@ func CreateUser(ctx context.Context, c *httpclient.Client, email string, permiss
 	}
 	return &out, nil
 }
+
+// RequesterID returns zero when the caller must apply its mapping failure
+// policy. Only newly created users receive permissions from this plugin.
+func RequesterID(ctx context.Context, client *httpclient.Client, email string, uhd, autoApprove bool) int {
+	user, err := FindUserByEmail(ctx, client, email)
+	if err == nil && user == nil {
+		permissions := PermRequest
+		if uhd {
+			permissions |= PermRequest4K
+		}
+		if autoApprove {
+			permissions |= PermAutoApprove
+			if uhd {
+				permissions |= PermAutoApprove4K
+			}
+		}
+		user, err = CreateUser(ctx, client, email, permissions)
+	}
+	if err != nil || user.ID <= 0 {
+		return 0
+	}
+	return user.ID
+}

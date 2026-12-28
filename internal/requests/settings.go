@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/seerr"
 	v1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
-	"google.golang.org/protobuf/types/known/structpb"
 )
 
 const (
@@ -67,20 +67,15 @@ func (s *settings) offers4K() bool {
 	return s.ready() && s.config["supports_4k"] == true
 }
 
-func (s *settings) connection(id string) *v1.RouterConnection {
-	if !s.ready() || id != slot {
-		return nil
+func serviceKind(media string) string {
+	if media == "series" {
+		return seerr.ServiceSonarr
 	}
-	// The source came from a Struct. Each caller gets its own mutable copy.
-	cfg, _ := structpb.NewStruct(s.config)
-	return &v1.RouterConnection{Id: slot, BaseUrl: s.address, ApiKey: s.apiKey, Config: cfg}
+	return seerr.ServiceRadarr
 }
 
 func serverKey(media string, uhd bool) string {
-	key := "radarr"
-	if media == "series" {
-		key = "sonarr"
-	}
+	key := serviceKind(media)
 	if uhd {
 		key += "_4k"
 	}
@@ -102,19 +97,17 @@ func (s *settings) pick(key string, rules []*v1.RequestRule) (string, string) {
 	return seerrDefault, ""
 }
 
-func (s *settings) route(media string, uhd bool, rules []*v1.RequestRule) (*v1.RouterConnection, error) {
+func (s *settings) route(media string, uhd bool, rules []*v1.RequestRule) (string, error) {
 	if !s.ready() || !slices.Contains(s.mediaTypes(), media) || (uhd && !s.offers4K()) {
-		return nil, nil
+		return "", nil
 	}
 	key := serverKey(media, uhd)
 	selected, _ := s.pick(key, rules)
 	if uhd && selected == skip4K {
-		return nil, nil
+		return "", nil
 	}
 	if !validServerID(selected) {
-		return nil, errors.New("Check the Seerr server selected for this request.")
+		return "", errors.New("Check the Seerr server selected for this request.")
 	}
-	c := s.connection(slot)
-	c.Config.Fields[key] = structpb.NewStringValue(selected)
-	return c, nil
+	return selected, nil
 }

@@ -85,7 +85,7 @@ func (s *Server) RuleForm(ctx context.Context, req *v1.RequestRuleFormRequest) (
 }
 
 // DescribeRules is local, including when an administrator is repairing a
-// broken connection. Fulfill checks explicit IDs on Seerr before sending.
+// broken connection. Dispatch checks explicit IDs on Seerr before sending.
 func (s *Server) DescribeRules(_ context.Context, req *v1.DescribeRequestRulesRequest) (*v1.DescribeRequestRulesResponse, error) {
 	current := s.settings.Load()
 	out := &v1.DescribeRequestRulesResponse{}

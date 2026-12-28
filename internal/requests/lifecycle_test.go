@@ -426,7 +426,7 @@ func TestRecoveryDoesNotAdoptHistoricalFailuresOrDeletedMedia(t *testing.T) {
 }
 
 func TestRetryChecksOriginalOrderBeforeApplyingChangedRoute(t *testing.T) {
-	for _, state := range []string{"absent", "original", "unknown destination", "unavailable", "new endpoint"} {
+	for _, state := range []string{"absent", "original", "unknown destination", "unavailable", "empty reply", "wrong title", "incomplete history", "new endpoint"} {
 		t.Run(state, func(t *testing.T) {
 			var probe atomic.Int32
 			var posts atomic.Int32
@@ -460,6 +460,15 @@ func TestRetryChecksOriginalOrderBeforeApplyingChangedRoute(t *testing.T) {
 							return
 						case "unavailable":
 							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						case "empty reply":
+							w.WriteHeader(http.StatusNoContent)
+							return
+						case "wrong title":
+							fmt.Fprint(w, `{"mediaInfo":{"tmdbId":99,"mediaType":"movie","requests":[]}}`)
+							return
+						case "incomplete history":
+							fmt.Fprint(w, `{"mediaInfo":{"tmdbId":42,"mediaType":"movie"}}`)
 							return
 						}
 					}
@@ -631,5 +640,143 @@ func TestUnairedSeriesNeedsAllDatedEpisodes(t *testing.T) {
 	episodes[1].Files = nil
 	if !available(facts, "series", false, false) {
 		t.Fatal("upcoming episodes blocked an aired series")
+	}
+}
+
+func TestUnavailableDestinationDoesNotPlaceOrRecoverAnOrder(t *testing.T) {
+	for _, servers := range []string{`[]`, `[{"id":0,"is4k":true}]`, ""} {
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/service/sonarr" {
+				t.Errorf("unexpected call %s", r.URL.Path)
+				return
+			}
+			if servers == "" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, servers)
+		}))
+		t.Cleanup(api.Close)
+		h := &testHost{t: t, approval: v1.RequestApproval_REQUEST_APPROVAL_NOT_NEEDED}
+		s := h.server(api.URL, false)
+		req := newAction("series")
+		req.Rules = []*v1.RequestRule{{Values: fieldsForTest(t, map[string]any{"sonarr_server_id": "0"})}}
+		h.act(s, req)
+		h.event(s, dueEvent(""))
+		o, err := readOrder(h.record)
+		if err != nil || o.Attempted || h.record.Phase != attention {
+			t.Fatalf("unconfirmed destination left an order to recover: %+v, %v", o, err)
+		}
+	}
+}
+
+// The selected server may be 0. A newer order for the same title on another
+// server must not divert recovery, even on a duplicate or an empty reply.
+func TestRecoverSelectedServerAndPollWithoutResubmitting(t *testing.T) {
+	for _, code := range []int{http.StatusConflict, http.StatusCreated} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var posts, queries atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/v1/service/sonarr", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `[{"id":0},{"id":1}]`)
+			})
+			mux.HandleFunc("POST /api/v1/request", func(w http.ResponseWriter, r *http.Request) {
+				posts.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["serverId"] != float64(0) || body["seasons"] != "all" || body["userId"] != nil {
+					t.Errorf("incorrect request: %v, %v", body, err)
+				}
+				w.WriteHeader(code)
+			})
+			mux.HandleFunc("GET /api/v1/tv/42", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `{"seasons":[{"seasonNumber":1}],"mediaInfo":{"mediaType":"tv","tmdbId":42,"requests":[
+					{"id":12,"status":2,"serverId":0,"seasons":[{"seasonNumber":1}]},
+					{"id":13,"status":2,"serverId":1,"seasons":[{"seasonNumber":1}]}
+				]}}`)
+			})
+			mux.HandleFunc("GET /api/v1/request/12", func(w http.ResponseWriter, r *http.Request) {
+				if queries.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+				} else {
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			api := httptest.NewServer(mux)
+			defer api.Close()
+			h := &testHost{t: t, approval: v1.RequestApproval_REQUEST_APPROVAL_NOT_NEEDED}
+			s := h.server(api.URL, false)
+			req := newAction("series")
+			req.Rules = []*v1.RequestRule{{Values: fieldsForTest(t, map[string]any{"sonarr_server_id": "0"})}}
+			h.act(s, req)
+			h.event(s, dueEvent(""))
+			h.event(s, dueEvent(""))
+			o, err := readOrder(h.record)
+			if err != nil || o.ExternalID != "12" || h.record.Phase != working || h.record.DueAt == nil {
+				t.Fatalf("recovery lost the selected server or stopped after a transient outage: %+v, %v", o, err)
+			}
+			h.event(s, dueEvent(""))
+			if h.record.Phase != ended || h.record.DueAt != nil || posts.Load() != 1 {
+				t.Fatalf("deleted Seerr order remained open or was duplicated: %s, %d posts", h.record.Phase, posts.Load())
+			}
+		})
+	}
+}
+
+func TestMappedUserCreationAndFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		auto, uhd, required bool
+		permissions, userID int
+	}{
+		{"manual approval", false, false, true, 32, 8},
+		{"auto approved 4K", true, true, true, 32 | 128 | 1024 | 32768, 8},
+		{"optional mapping", true, false, false, 32 | 128, 0},
+		{"required mapping", true, false, true, 32 | 128, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/v1/user", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `{"results":[]}`)
+			})
+			mux.HandleFunc("POST /api/v1/user", func(w http.ResponseWriter, r *http.Request) {
+				var user struct{ Permissions int }
+				if err := json.NewDecoder(r.Body).Decode(&user); err != nil || user.Permissions != tc.permissions {
+					t.Errorf("wrong account permissions: %d, %v", user.Permissions, err)
+				}
+				fmt.Fprintf(w, `{"id":%d}`, tc.userID)
+			})
+			mux.HandleFunc("POST /api/v1/request", func(w http.ResponseWriter, r *http.Request) {
+				posts.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["is4k"] != tc.uhd || body["serverId"] != nil || body["seasons"] != nil {
+					t.Errorf("incorrect movie order: %v, %v", body, err)
+				}
+				if tc.userID == 0 && body["userId"] != nil || tc.userID != 0 && body["userId"] != float64(tc.userID) {
+					t.Errorf("incorrect attribution: %v", body["userId"])
+				}
+				fmt.Fprint(w, `{"id":42}`)
+			})
+			api := httptest.NewServer(mux)
+			defer api.Close()
+			h := &testHost{t: t, approval: v1.RequestApproval_REQUEST_APPROVAL_NOT_NEEDED}
+			s := h.server(api.URL, true)
+			cfg := s.settings.Load()
+			cfg.config["auto_approve"], cfg.config["require_mapped_user"] = tc.auto, tc.required
+			req := newAction("movie")
+			if tc.uhd {
+				req.Values = fieldsForTest(t, map[string]any{"version": "4k"})
+				req.Viewer.Grants = []*v1.RequestGrant{{Key: requestsystem.Permission4K, Level: v1.RequestPermissionLevel_REQUEST_PERMISSION_LEVEL_ALLOWED}}
+			}
+			h.act(s, req)
+			h.event(s, dueEvent("viewer@example.invalid"))
+			if tc.userID == 0 && tc.required {
+				if h.record.Phase != attention || posts.Load() != 0 {
+					t.Fatal("required mapping fell back to the key owner")
+				}
+			} else if posts.Load() != 1 || h.record.Phase != working {
+				t.Fatal("expected one order")
+			}
+		})
 	}
 }

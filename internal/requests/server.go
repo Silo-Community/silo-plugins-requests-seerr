@@ -1,5 +1,5 @@
 // Package requests runs a Seerr request system. Silo owns approval and storage.
-// Only a due event can order, using the same router as built-in requests.
+// Only a due event can place an order.
 package requests
 
 import (
@@ -75,9 +75,8 @@ const (
 // An order pins a single version to its destination. Credentials and the
 // requester's address exist only during a call, never in a record.
 type order struct {
-	Connection string
-	Endpoint   string
-	ServerID   string
+	Endpoint string
+	ServerID string
 	// Only used if a retry finds no previous order on the same endpoint.
 	RetryServerID string
 	// Preserve the tiers offered when the person chose this version.
@@ -89,30 +88,18 @@ type order struct {
 
 func readOrder(r *v1.RequestRecord) (order, error) {
 	var o order
-	if err := json.Unmarshal(r.GetData(), &o); err != nil || o.Connection == "" || o.Endpoint == "" {
+	if err := json.Unmarshal(r.GetData(), &o); err != nil || o.Endpoint == "" || !validServerID(o.ServerID) || (o.RetryServerID != "" && !validServerID(o.RetryServerID)) {
 		return order{}, errors.New("invalid Seerr order")
 	}
 	return o, nil
 }
 
-func endpoint(c *v1.RouterConnection) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(c.GetBaseUrl())))
+func (s *settings) endpoint() string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(s.address)))
 }
 
 func is4K(r *v1.RequestRecord) bool {
 	return slices.Contains(r.GetPermissions(), requestsystem.Permission4K)
-}
-
-func (o *order) target(r *v1.RequestRecord, c *v1.RouterConnection) {
-	id := c.GetConfig().GetFields()[serverKey(r.GetTitle().GetMediaType(), is4K(r))].GetStringValue()
-	if !o.Attempted {
-		o.Connection, o.Endpoint, o.ServerID = c.GetId(), endpoint(c), id
-		return
-	}
-	o.RetryServerID = ""
-	if c != nil && endpoint(c) == o.Endpoint {
-		o.RetryServerID = id
-	}
 }
 
 func (o order) commit(ctx context.Context, host Host, r *v1.RequestRecord, needsApproval bool, token string) (*v1.RequestRecord, *v1.RequestCommitProblem, error) {
