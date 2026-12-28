@@ -284,6 +284,20 @@ func TestArrivalWhileAwaitingApproval(t *testing.T) {
 	}
 }
 
+func TestRefusedArrivalKeepsApprovalActions(t *testing.T) {
+	// The host required approval at commit, after the plugin read the grants.
+	h := &testHost{t: t, approval: pending}
+	s := h.server("https://provider.example", false)
+	h.act(s, newAction("movie"))
+	h.facts.Files = []*v1.LibraryFileFacts{{Height: 1080}}
+	h.visible.Files = h.facts.Files
+	h.rejectStart = v1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_APPROVAL
+	h.event(s, dueEvent(""))
+	if h.record.Phase != waiting || !slices.ContainsFunc(h.record.Actions, func(a *v1.RequestAction) bool { return a.Kind == approve }) || !slices.Equal(h.notices, []string{"submitted"}) {
+		t.Fatalf("no approval after a rejected delivery: %v, %v", h.record.Actions, h.notices)
+	}
+}
+
 func TestWholeSeriesWaitsForEpisodeMetadata(t *testing.T) {
 	h := &testHost{t: t, approval: v1.RequestApproval_REQUEST_APPROVAL_NOT_NEEDED}
 	s := h.server("https://example.invalid", false)

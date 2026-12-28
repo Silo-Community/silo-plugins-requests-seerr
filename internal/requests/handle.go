@@ -86,15 +86,24 @@ func (s *Server) handle(ctx context.Context, h Host, event *v1.RequestEvent) err
 	return nil
 }
 
+func canApprove(actions []*v1.RequestAction) bool {
+	return slices.ContainsFunc(actions, func(a *v1.RequestAction) bool { return a.Kind == approve })
+}
+
 func (o order) save(ctx context.Context, h Host, r *v1.RequestRecord) error {
+	actions := r.Actions
 	saved, p, err := o.commit(ctx, h, r, r.Approval == pending, "")
+	// The host can require approval at creation after grants were read.
+	// If it rejects the arrival, leave the approver a decision to make.
+	if err == nil && r.Phase == done && r.Approval == pending && p.GetCode() == v1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_APPROVAL {
+		if canApprove(actions) {
+			return nil
+		}
+		r.Phase = waiting
+		saved, p, err = o.commit(ctx, h, r, true, "")
+	}
 	if err != nil {
 		return err
-	}
-	// The host rechecks the library in its transaction. If it cannot
-	// confirm the arrival, leave the existing approval decision open.
-	if r.Phase == done && r.Approval == pending && p.GetCode() == v1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_APPROVAL {
-		return nil
 	}
 	if p != nil {
 		return fmt.Errorf("saving request: %s", p.GetCode())
@@ -164,7 +173,7 @@ func (o order) advance(ctx context.Context, h Host, cfg *settings, r *v1.Request
 		}
 	}
 	if r.Approval == pending {
-		if !slices.ContainsFunc(r.Actions, func(a *v1.RequestAction) bool { return a.Kind == approve }) {
+		if !canApprove(r.Actions) {
 			r.Phase, r.Label, r.DueAt = waiting, "", nil
 			if err := o.save(ctx, h, r); err != nil {
 				return err
