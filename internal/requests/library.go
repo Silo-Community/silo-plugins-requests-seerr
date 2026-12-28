@@ -26,6 +26,9 @@ func hasCopy(facts *v1.LibraryTitleFacts, media string, uhd, anyResolution bool)
 
 // Require all aired episodes, or all dated episodes before the series premieres.
 func available(facts *v1.LibraryTitleFacts, media string, uhd, anyResolution bool) bool {
+	if media == requestsystem.MediaSeries && facts.GetEpisodeMetadataIncomplete() {
+		return false
+	}
 	if !hasCopy(facts, media, uhd, anyResolution) {
 		return false
 	}

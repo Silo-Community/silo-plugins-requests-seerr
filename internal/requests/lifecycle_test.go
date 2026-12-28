@@ -78,6 +78,15 @@ func (h *testHost) Commit(_ context.Context, writes []*v1.RequestRecordWrite, to
 	} else if token == "decline" {
 		r.Approval = v1.RequestApproval_REQUEST_APPROVAL_DECLINED
 	}
+	if r.Phase == done && h.record.GetApproval() == pending {
+		if r.Approval != pending || !slices.Equal(h.record.Permissions, r.Permissions) {
+			h.t.Fatal("plugin changed approval or permissions to claim delivery")
+		}
+		if is4K(h.record) || h.rejectStart != 0 {
+			return nil, &v1.RequestCommitProblem{Code: v1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_APPROVAL}, nil
+		}
+		r.Approval = v1.RequestApproval_REQUEST_APPROVAL_NOT_NEEDED
+	}
 	if r.Phase == working {
 		if r.Approval == pending {
 			h.t.Fatal("work before approval")
@@ -197,10 +206,13 @@ func TestApprovalRoutesTheChosenVersionOnBehalfOfTheOriginalRequester(t *testing
 	if h.act(s, req).GetRefused().GetCode() != requestsystem.RefusedRequested {
 		t.Fatal("duplicate request accepted")
 	}
+	h.facts.Files = []*v1.LibraryFileFacts{{Height: 2160}}
+	h.visible.Files = h.facts.Files
 	h.event(s, dueEvent(email))
-	if posts.Load() != 0 {
-		t.Fatal("ordered before approval")
+	if posts.Load() != 0 || h.record.Phase != waiting || h.record.Approval != pending || slices.Contains(h.notices, "available") {
+		t.Fatal("4K bypassed approval")
 	}
+	h.facts.Files, h.visible.Files = nil, nil
 	change := &v1.RequestActionRequest{Kind: approve, ActionId: "approve", ActToken: "approve", RecordId: "one", RecordRevision: h.record.Revision, Rules: rule("2"), Viewer: &v1.RequestViewer{Email: "moderator@example.invalid"}}
 	if h.act(s, change).GetDone() == nil || posts.Load() != 0 {
 		t.Fatal("order must wait for a due event")
@@ -240,6 +252,64 @@ func TestApprovalRoutesTheChosenVersionOnBehalfOfTheOriginalRequester(t *testing
 	h.event(s, library)
 	if h.record.Phase != removed || posts.Load() != 1 {
 		t.Fatal("missing file must never reorder")
+	}
+}
+
+func TestArrivalWhileAwaitingApproval(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("contacted Seerr while waiting for approval")
+	}))
+	defer api.Close()
+	h := &testHost{t: t, approval: pending}
+	s := h.server(api.URL, false)
+	req := newAction("movie")
+	req.Viewer.Grants = []*v1.RequestGrant{{Key: requestsystem.PermissionRequest, Level: v1.RequestPermissionLevel_REQUEST_PERMISSION_LEVEL_APPROVAL}}
+	h.act(s, req)
+	library := &v1.RequestEvent{Event: &v1.RequestEvent_LibraryChanged{LibraryChanged: req.Title}}
+	h.facts.Files = []*v1.LibraryFileFacts{{Height: 1080}}
+	h.event(s, dueEvent(""))
+	if h.record.Phase != waiting || !slices.Equal(h.notices, []string{"submitted"}) {
+		t.Fatal("hidden copy changed a pending request")
+	}
+	h.visible.Files = h.facts.Files
+	h.rejectStart = v1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_APPROVAL
+	h.event(s, library)
+	if h.record.Approval != pending || h.record.Phase != waiting || !slices.Equal(h.notices, []string{"submitted"}) {
+		t.Fatal("delivery without host confirmation")
+	}
+	h.rejectStart = 0
+	h.event(s, library)
+	if h.record.Phase != done || h.record.Approval == pending || len(h.record.Actions) != 0 || !slices.Equal(h.notices, []string{"submitted", "available"}) {
+		t.Fatal("visible Standard arrival left pending")
+	}
+}
+
+func TestWholeSeriesWaitsForEpisodeMetadata(t *testing.T) {
+	h := &testHost{t: t, approval: v1.RequestApproval_REQUEST_APPROVAL_NOT_NEEDED}
+	s := h.server("https://example.invalid", false)
+	req := newAction("series")
+	h.facts.Seasons = []*v1.LibrarySeasonFacts{{Number: 1, Episodes: []*v1.LibraryEpisodeFacts{
+		{Number: 1, AirDate: "2020-01-01", Files: []*v1.LibraryFileFacts{{Height: 1080}}},
+	}}}
+	h.visible.Seasons = h.facts.Seasons
+	h.facts.EpisodeMetadataIncomplete, h.visible.EpisodeMetadataIncomplete = true, true
+	req.Preview = true
+	if h.act(s, req).GetForm() == nil {
+		t.Error("hid the request form for a series missing episode metadata")
+	}
+	req.Preview = false
+	if h.act(s, req).GetDone() == nil {
+		t.Fatal("refused a series missing episode metadata")
+	}
+	library := &v1.RequestEvent{Event: &v1.RequestEvent_LibraryChanged{LibraryChanged: req.Title}}
+	h.event(s, library)
+	if h.record.Phase != waiting || slices.Contains(h.notices, "available") {
+		t.Fatal("delivered a series missing episode metadata")
+	}
+	h.facts.EpisodeMetadataIncomplete, h.visible.EpisodeMetadataIncomplete = false, false
+	h.event(s, library)
+	if h.record.Phase != done || !slices.Equal(h.notices, []string{"available"}) {
+		t.Fatal("did not deliver after metadata was repaired")
 	}
 }
 
@@ -317,8 +387,8 @@ func TestNoOrderWithoutApprovalOrRequesterIdentity(t *testing.T) {
 			req.Viewer.Email = "before@example.invalid"
 			h.act(s, req)
 			h.event(s, dueEvent(""))
-			if h.record.Phase != tc.phase {
-				t.Fatalf("phase %v, want %v", h.record.Phase, tc.phase)
+			if h.record.Phase != tc.phase || h.record.Failed != (tc.phase == ended) {
+				t.Fatalf("phase %v, failed %v, want %v", h.record.Phase, h.record.Failed, tc.phase)
 			}
 			if tc.mapped && !strings.Contains(strings.ToLower(h.record.Reason), "email") {
 				t.Fatal("missing email pause needs a reason")
@@ -358,7 +428,7 @@ func TestDecisionsBeforeDispatch(t *testing.T) {
 				}
 			}
 			h.event(s, dueEvent(""))
-			if h.record.Phase != ended || len(h.record.Actions) > 0 || h.record.DueAt != nil {
+			if h.record.Phase != ended || h.record.Failed || len(h.record.Actions) > 0 || h.record.DueAt != nil {
 				t.Fatal("ended request left active")
 			}
 		})
@@ -697,6 +767,8 @@ func TestRecoverSelectedServerAndPollWithoutResubmitting(t *testing.T) {
 			mux.HandleFunc("GET /api/v1/request/12", func(w http.ResponseWriter, r *http.Request) {
 				if queries.Add(1) == 1 {
 					w.WriteHeader(http.StatusServiceUnavailable)
+				} else if code == http.StatusCreated {
+					_, _ = fmt.Fprint(w, `{"id":12,"status":4}`)
 				} else {
 					w.WriteHeader(http.StatusNotFound)
 				}
@@ -715,8 +787,8 @@ func TestRecoverSelectedServerAndPollWithoutResubmitting(t *testing.T) {
 				t.Fatalf("recovery lost the selected server or stopped after a transient outage: %+v, %v", o, err)
 			}
 			h.event(s, dueEvent(""))
-			if h.record.Phase != ended || h.record.DueAt != nil || posts.Load() != 1 {
-				t.Fatalf("deleted Seerr order remained open or was duplicated: %s, %d posts", h.record.Phase, posts.Load())
+			if h.record.Phase != ended || !h.record.Failed || h.record.DueAt != nil || posts.Load() != 1 || !slices.Equal(h.notices, []string{"failed"}) {
+				t.Fatalf("lost or duplicated Seerr failure: %s, %v, %d posts", h.record.Phase, h.record.Failed, posts.Load())
 			}
 		})
 	}

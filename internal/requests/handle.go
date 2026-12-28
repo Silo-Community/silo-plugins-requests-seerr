@@ -91,6 +91,11 @@ func (o order) save(ctx context.Context, h Host, r *v1.RequestRecord) error {
 	if err != nil {
 		return err
 	}
+	// The host rechecks the library in its transaction. If it cannot
+	// confirm the arrival, leave the existing approval decision open.
+	if r.Phase == done && r.Approval == pending && p.GetCode() == v1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_APPROVAL {
+		return nil
+	}
 	if p != nil {
 		return fmt.Errorf("saving request: %s", p.GetCode())
 	}
@@ -100,7 +105,7 @@ func (o order) save(ctx context.Context, h Host, r *v1.RequestRecord) error {
 	case attention:
 		notify(ctx, h, saved, "approvers", "failed", "needs attention.")
 	case ended:
-		if saved.Label != "Cancelled" {
+		if saved.Failed {
 			notify(ctx, h, saved, "requester", "failed", "could not be fulfilled.")
 		}
 	}
@@ -118,17 +123,9 @@ func notify(ctx context.Context, h Host, r *v1.RequestRecord, audience, kind, me
 }
 
 func (o order) advance(ctx context.Context, h Host, cfg *settings, r *v1.RequestRecord, event *v1.RequestEvent) error {
-	if r.Approval == pending {
-		if !slices.ContainsFunc(r.Actions, func(a *v1.RequestAction) bool { return a.Kind == approve }) {
-			r.Phase, r.Label, r.DueAt = waiting, "", nil
-			if err := o.save(ctx, h, r); err != nil {
-				return err
-			}
-			notify(ctx, h, r, "approvers", "submitted", "is waiting for approval.")
-		}
-		return nil
-	}
-	if r.Approval != v1.RequestApproval_REQUEST_APPROVAL_NOT_NEEDED && r.Approval != v1.RequestApproval_REQUEST_APPROVAL_GRANTED {
+	switch r.Approval {
+	case pending, v1.RequestApproval_REQUEST_APPROVAL_NOT_NEEDED, v1.RequestApproval_REQUEST_APPROVAL_GRANTED:
+	default:
 		return nil
 	}
 	titles := []*v1.RequestTitle{r.Title}
@@ -148,7 +145,9 @@ func (o order) advance(ctx context.Context, h Host, cfg *settings, r *v1.Request
 		}
 		return nil
 	}
-	if available(facts[0], media, is4K(r), o.AnyResolution) {
+	// Silo can confirm an independent arrival without approval only for
+	// requests using the base permission. A 4K request still needs approval.
+	if (r.Approval != pending || !is4K(r)) && available(facts[0], media, is4K(r), o.AnyResolution) {
 		seen, err := h.LibraryFactsFor(ctx, r.AccountId, r.ProfileId, titles)
 		if err != nil {
 			return err
@@ -160,9 +159,19 @@ func (o order) advance(ctx context.Context, h Host, cfg *settings, r *v1.Request
 		case available(seen[0], media, is4K(r), o.AnyResolution):
 			r.Phase, r.Label, r.Reason, r.DueAt, r.Parts = done, "", "", nil, nil
 			return o.save(ctx, h, r)
-		case r.Phase != removed:
+		case r.Phase != removed && r.Approval != pending:
 			return o.pause(ctx, h, r, checkRequest)
 		}
+	}
+	if r.Approval == pending {
+		if !slices.ContainsFunc(r.Actions, func(a *v1.RequestAction) bool { return a.Kind == approve }) {
+			r.Phase, r.Label, r.DueAt = waiting, "", nil
+			if err := o.save(ctx, h, r); err != nil {
+				return err
+			}
+			notify(ctx, h, r, "approvers", "submitted", "is waiting for approval.")
+		}
+		return nil
 	}
 	// Library changes can only update availability. They cannot place orders
 	// or retry an order while the original HTTP call may still be in flight.
@@ -243,8 +252,7 @@ func (o order) dispatch(ctx context.Context, h Host, cfg *settings, r *v1.Reques
 			return nil
 		}
 		if p.GetCode() == v1.RequestCommitProblemCode_REQUEST_COMMIT_PROBLEM_CODE_PERMISSION {
-			r.Phase, r.Label, r.DueAt = ended, "Stopped", nil
-			return o.save(ctx, h, r)
+			return o.fail(ctx, h, r, "Stopped")
 		}
 		return fmt.Errorf("starting request: %s", p.GetCode())
 	}
@@ -283,6 +291,11 @@ func (o order) dispatch(ctx context.Context, h Host, cfg *settings, r *v1.Reques
 func nextCheck(d time.Duration) *timestamppb.Timestamp { return timestamppb.New(time.Now().Add(d)) }
 
 const checkRequest = "Ask an administrator to check this request."
+
+func (o order) fail(ctx context.Context, h Host, r *v1.RequestRecord, label string) error {
+	r.Phase, r.Label, r.Failed, r.DueAt, r.Parts = ended, label, true, nil, nil
+	return o.save(ctx, h, r)
+}
 
 func (o order) pause(ctx context.Context, h Host, r *v1.RequestRecord, reason string) error {
 	r.Phase, r.Label, r.Reason, r.DueAt, r.Parts = attention, "", reason, nil, nil
@@ -327,13 +340,13 @@ func (o order) poll(ctx context.Context, h Host, r *v1.RequestRecord, client *ht
 	r.Phase, r.Label, r.Parts, r.DueAt = working, "Waiting for server", nil, nextCheck(time.Minute)
 	if err != nil {
 		if status, ok := errors.AsType[*httpclient.StatusError](err); ok && status.StatusCode == http.StatusNotFound {
-			r.Phase, r.Label, r.DueAt = ended, "Request failed", nil
+			return o.fail(ctx, h, r, "Request failed")
 		}
 		return o.save(ctx, h, r)
 	}
 	switch seerr.MapStatus(current.Status, current.MediaStatus()) {
 	case "failed":
-		r.Phase, r.Label, r.DueAt = ended, "Request failed", nil
+		return o.fail(ctx, h, r, "Request failed")
 	case "completed":
 		// Only a library scan can establish availability for this profile.
 		r.Label, r.DueAt = "Waiting for library", nextCheck(5*time.Minute)

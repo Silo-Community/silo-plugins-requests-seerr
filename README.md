@@ -31,6 +31,11 @@ Standard. An approved request waits for a matching file in the requester's
 library before showing as available. Cancelling in Silo leaves orders already
 sent to Seerr in place.
 
+Series requests wait while Silo reports episode metadata gaps. When a
+matching copy is visible in the requester's library, the plugin fulfills a
+pending Standard request without placing a Seerr order. A pending 4K request
+still requires approval.
+
 ## API key
 
 Use a key from **Settings > General** in Seerr. The key owner needs permission
