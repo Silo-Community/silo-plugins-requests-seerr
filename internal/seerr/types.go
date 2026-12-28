@@ -19,7 +19,7 @@ type CreateRequestBody struct {
 	MediaType string `json:"mediaType"` // "movie" | "tv"
 	MediaID   int    `json:"mediaId"`   // TMDB id
 	Is4K      bool   `json:"is4k"`
-	Seasons   any    `json:"seasons,omitempty"` // "all" for tv; omitted for movie
+	Seasons   string `json:"seasons,omitempty"` // "all" for tv; omitted for movie
 	UserID    int    `json:"userId,omitempty"`
 	ServerID  *int   `json:"serverId,omitempty"`
 }
@@ -42,25 +42,28 @@ type MediaInfo struct {
 // keeps it (server/lib/downloadtracker.ts DownloadingItem). Sonarr lists a
 // season pack once per episode, each item carrying the whole pack's size.
 type DownloadItem struct {
-	Size     float64 `json:"size"`
-	SizeLeft float64 `json:"sizeLeft"`
-	Status   string  `json:"status"` // the *arr queue status
-	// EstimatedCompletionTime is a JavaScript Date built from the *arr value:
-	// null when the queue item omitted it, the Unix epoch when it sent null.
-	// Kept as a string so an unparseable value loses the ETA, not the status.
-	EstimatedCompletionTime string `json:"estimatedCompletionTime"`
-	DownloadID              string `json:"downloadId"`
+	Size       float64 `json:"size"`
+	SizeLeft   float64 `json:"sizeLeft"`
+	DownloadID string  `json:"downloadId"`
 	// Title is the release title. It only tells apart downloads that have no
 	// DownloadID yet, and is never sent to the host.
 	Title string `json:"title"`
 }
 
+type season struct {
+	Number int `json:"seasonNumber"`
+}
+
 // MediaRequest is the Seerr request object returned by create/get/list.
 type MediaRequest struct {
-	ID     int       `json:"id"`
-	Status int       `json:"status"` // MediaRequestStatus
-	Is4K   bool      `json:"is4k"`
-	Media  MediaInfo `json:"media"`
+	ID      int       `json:"id"`
+	Status  int       `json:"status"` // MediaRequestStatus
+	Is4K    bool      `json:"is4k"`
+	Media   MediaInfo `json:"media"`
+	Seasons []season  `json:"seasons"`
+
+	// Only the title detail response can establish whole-series coverage.
+	CoversSeries bool `json:"-"`
 
 	// A missing/null serverId means Seerr chose its default at submission.
 	// It cannot confirm a later explicit server selection, including server 0.
@@ -121,7 +124,7 @@ const (
 )
 
 // MapStatus maps a Seerr request's status and its tier's media status
-// (MediaRequest.MediaStatus) onto Silo's target status vocabulary. Order
+// (MediaRequest.MediaStatus) to the status to display. Order
 // matters: terminal request failures win, then availability, then in-progress,
 // else queued.
 func MapStatus(requestStatus, mediaStatus int) string {

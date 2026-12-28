@@ -5,9 +5,9 @@
   "silo_api_version": "v1",
   "presentation": {
     "display_name": "Seerr Requests",
-    "summary": "Submit Silo movie and series requests through a Seerr-compatible server.",
+    "summary": "Run movie and series requests with Seerr.",
     "description_markdown": "Connects Silo to Seerr, including Jellyseerr and Overseerr-compatible deployments. Seerr continues to manage its own Sonarr and Radarr services while the plugin maps Silo request identities, HD and 4K intent, and request status.",
-    "setup_markdown": "Install the plugin and add a Seerr connection in Silo with its base URL and an API key owned by a Seerr administrator or auto-approve user. Choose whether the connection handles 4K and whether requests should be attributed to the API-key owner or mapped to Silo users by email. Optionally, pick which of Seerr's Radarr and Sonarr servers HD and 4K requests go to; Silo request routes can override that choice per rule.",
+    "setup_markdown": "In Settings > Requests, choose Seerr Requests under Run requests with. Import an existing Seerr connection or enter the address and API key. To match users by email, allow Silo to share requester email addresses.",
     "homepage_url": "https://github.com/seerr-team/seerr",
     "source_url": "https://github.com/Silo-Community/silo-plugins-requests-seerr",
     "support_url": "https://github.com/Silo-Community/silo-plugins-requests-seerr/issues",
@@ -38,179 +38,199 @@
       "arch": "arm64"
     }
   ],
-  "global_config_schema": [],
-  "capabilities": [
+  "global_config_schema": [
     {
-      "type": "request_router.v1",
-      "id": "seerr",
-      "display_name": "Seerr",
-      "description": "Fulfill content requests through a Seerr (Overseerr/Jellyseerr) instance.",
-      "request_router": {
-        "reports_download_progress": true
-      },
-      "config_schema": [
-        {
-          "key": "connection",
-          "title": "Seerr",
-          "json_schema": "{\"type\":\"object\",\"properties\":{\"supports_4k\":{\"type\":\"boolean\"},\"requester_mode\":{\"type\":\"string\"},\"auto_approve\":{\"type\":\"boolean\"},\"require_mapped_user\":{\"type\":\"boolean\"},\"radarr_server_id\":{\"type\":\"string\"},\"radarr_4k_server_id\":{\"type\":\"string\"},\"sonarr_server_id\":{\"type\":\"string\"},\"sonarr_4k_server_id\":{\"type\":\"string\"}}}",
-          "admin_form": {
-            "submit_label": "Save connection",
-            "fields": [
+      "key": "seerr",
+      "title": "Seerr",
+      "json_schema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"api_key\":{\"type\":\"string\",\"writeOnly\":true},\"media\":{\"type\":\"string\",\"enum\":[\"both\",\"movie\",\"series\"]},\"supports_4k\":{\"type\":\"boolean\"},\"requester_mode\":{\"type\":\"string\",\"enum\":[\"admin\",\"mapped\"]},\"auto_approve\":{\"type\":\"boolean\"},\"require_mapped_user\":{\"type\":\"boolean\"},\"radarr_server_id\":{\"type\":\"string\"},\"radarr_4k_server_id\":{\"type\":\"string\"},\"sonarr_server_id\":{\"type\":\"string\"},\"sonarr_4k_server_id\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+      "admin_form": {
+        "fields": [
+          {
+            "key": "url",
+            "label": "Address",
+            "control": "ADMIN_FORM_CONTROL_TEXT"
+          },
+          {
+            "key": "api_key",
+            "label": "API key",
+            "control": "ADMIN_FORM_CONTROL_PASSWORD",
+            "description": "In Seerr, open Settings > General. Enter the key again when you change the address.",
+            "secret": true
+          },
+          {
+            "key": "media",
+            "label": "Accept requests for",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "default_value": "both",
+            "options": [
               {
-                "key": "supports_4k",
-                "label": "This Seerr handles 4K requests",
-                "control": "ADMIN_FORM_CONTROL_SWITCH",
-                "default_value": false,
-                "description": "Enable only if the Seerr instance has a 4K Sonarr/Radarr configured. When off, 2160p requests are not sent to this connection."
+                "label": "Movies and series",
+                "value": "both"
               },
               {
-                "key": "requester_mode",
-                "label": "Attribute requests to",
-                "control": "ADMIN_FORM_CONTROL_SELECT",
-                "default_value": "admin",
-                "description": "Admin user: all requests come from the API-key owner (auto-approved). Map to Silo users: attribute each request to the Seerr user matching the requester's email (created if missing).",
-                "options": [
-                  {
-                    "value": "admin",
-                    "label": "Admin user (API key owner)"
-                  },
-                  {
-                    "value": "mapped",
-                    "label": "Map to Silo users"
-                  }
-                ]
+                "label": "Movies",
+                "value": "movie"
               },
               {
-                "key": "auto_approve",
-                "label": "Auto-approve requests",
-                "control": "ADMIN_FORM_CONTROL_SWITCH",
-                "default_value": true,
-                "description": "Mapped users' requests are auto-approved. Off: they land in Seerr's per-user approval queue.",
-                "show_when": [
-                  {
-                    "field": "requester_mode",
-                    "equals": [
-                      "mapped"
-                    ]
-                  }
-                ]
+                "label": "Series",
+                "value": "series"
+              }
+            ]
+          },
+          {
+            "key": "supports_4k",
+            "label": "This Seerr handles 4K requests",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": false,
+            "description": "Enable this only if Seerr has servers for 4K requests."
+          },
+          {
+            "key": "requester_mode",
+            "label": "Attribute requests to",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "default_value": "admin",
+            "description": "To match users by email, allow Silo to share requester email addresses with this plugin. Seerr creates an account if needed.",
+            "options": [
+              {
+                "value": "admin",
+                "label": "Admin user (API key owner)"
               },
               {
-                "key": "require_mapped_user",
-                "label": "Fail the request if the user can't be mapped",
-                "control": "ADMIN_FORM_CONTROL_SWITCH",
-                "default_value": false,
-                "description": "On: a request whose Silo user can't be matched/created on Seerr fails instead of being submitted under the admin.",
-                "show_when": [
-                  {
-                    "field": "requester_mode",
-                    "equals": [
-                      "mapped"
-                    ]
-                  }
-                ]
-              },
+                "value": "mapped",
+                "label": "Map to Silo users"
+              }
+            ]
+          },
+          {
+            "key": "auto_approve",
+            "label": "Auto-approve requests",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": true,
+            "description": "Give newly created Seerr accounts permission to approve their own requests.",
+            "show_when": [
               {
-                "key": "radarr_server_id",
-                "label": "Radarr server (movies)",
-                "control": "ADMIN_FORM_CONTROL_SELECT",
-                "default_value": "default",
-                "dynamic_options": true,
-                "description": "The Seerr Radarr server that HD movie requests go to. Ignored for series. Seerr default uses whichever server Seerr marks as default. A chosen server gets its own quality profile, root folder and tags from Seerr. Silo request routes can override this per rule.",
-                "options": [
-                  {
-                    "value": "default",
-                    "label": "Seerr default"
-                  }
-                ]
-              },
-              {
-                "key": "radarr_4k_server_id",
-                "label": "Radarr 4K server (movies)",
-                "control": "ADMIN_FORM_CONTROL_SELECT",
-                "default_value": "default",
-                "dynamic_options": true,
-                "description": "The Seerr 4K Radarr server that 4K movie requests go to. Ignored for series. Seerr default uses whichever server Seerr marks as default. A chosen server gets its own quality profile, root folder and tags from Seerr. Silo request routes can override this per rule.",
-                "options": [
-                  {
-                    "value": "default",
-                    "label": "Seerr default"
-                  }
-                ],
-                "show_when": [
-                  {
-                    "field": "supports_4k",
-                    "equals": [
-                      "true"
-                    ]
-                  }
-                ]
-              },
-              {
-                "key": "sonarr_server_id",
-                "label": "Sonarr server (series)",
-                "control": "ADMIN_FORM_CONTROL_SELECT",
-                "default_value": "default",
-                "dynamic_options": true,
-                "description": "The Seerr Sonarr server that HD series requests go to. Ignored for movies. Seerr default uses whichever server Seerr marks as default. A chosen server gets its own quality profile, root folder and tags from Seerr. Silo request routes can override this per rule.",
-                "options": [
-                  {
-                    "value": "default",
-                    "label": "Seerr default"
-                  }
-                ]
-              },
-              {
-                "key": "sonarr_4k_server_id",
-                "label": "Sonarr 4K server (series)",
-                "control": "ADMIN_FORM_CONTROL_SELECT",
-                "default_value": "default",
-                "dynamic_options": true,
-                "description": "The Seerr 4K Sonarr server that 4K series requests go to. Ignored for movies. Seerr default uses whichever server Seerr marks as default. A chosen server gets its own quality profile, root folder and tags from Seerr. Silo request routes can override this per rule.",
-                "options": [
-                  {
-                    "value": "default",
-                    "label": "Seerr default"
-                  }
-                ],
-                "show_when": [
-                  {
-                    "field": "supports_4k",
-                    "equals": [
-                      "true"
-                    ]
-                  }
+                "field": "requester_mode",
+                "equals": [
+                  "mapped"
                 ]
               }
-            ],
-            "sections": [
+            ]
+          },
+          {
+            "key": "require_mapped_user",
+            "label": "Fail the request if the user can't be mapped",
+            "control": "ADMIN_FORM_CONTROL_SWITCH",
+            "default_value": false,
+            "description": "If Seerr cannot match or create the account, stop instead of using the API key owner.",
+            "show_when": [
               {
-                "key": "connection",
-                "title": "Seerr",
-                "field_keys": [
-                  "supports_4k",
-                  "requester_mode",
-                  "auto_approve",
-                  "require_mapped_user"
+                "field": "requester_mode",
+                "equals": [
+                  "mapped"
                 ]
+              }
+            ]
+          },
+          {
+            "key": "radarr_server_id",
+            "label": "Radarr server (movies)",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "default_value": "default",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "default",
+                "label": "Seerr default"
+              }
+            ]
+          },
+          {
+            "key": "radarr_4k_server_id",
+            "label": "Radarr 4K server (movies)",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "default_value": "default",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "default",
+                "label": "Seerr default"
               },
               {
-                "key": "servers",
-                "title": "Radarr and Sonarr servers",
-                "description": "Pick which of Seerr's Radarr and Sonarr servers each request goes to. Radarr fields apply to movies and Sonarr fields to series; leave a field on Seerr default to keep Seerr's own choice. In a Silo routing rule, set only the fields for that rule's media type.",
-                "collapsible": true,
-                "collapsed_default": true,
-                "field_keys": [
-                  "radarr_server_id",
-                  "radarr_4k_server_id",
-                  "sonarr_server_id",
-                  "sonarr_4k_server_id"
+                "value": "skip",
+                "label": "No 4K copy"
+              }
+            ],
+            "show_when": [
+              {
+                "field": "supports_4k",
+                "equals": [
+                  "true"
+                ]
+              }
+            ]
+          },
+          {
+            "key": "sonarr_server_id",
+            "label": "Sonarr server (series)",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "default_value": "default",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "default",
+                "label": "Seerr default"
+              }
+            ]
+          },
+          {
+            "key": "sonarr_4k_server_id",
+            "label": "Sonarr 4K server (series)",
+            "control": "ADMIN_FORM_CONTROL_SELECT",
+            "default_value": "default",
+            "dynamic_options": true,
+            "options": [
+              {
+                "value": "default",
+                "label": "Seerr default"
+              },
+              {
+                "value": "skip",
+                "label": "No 4K copy"
+              }
+            ],
+            "show_when": [
+              {
+                "field": "supports_4k",
+                "equals": [
+                  "true"
                 ]
               }
             ]
           }
-        }
+        ]
+      },
+      "check_before_save": true,
+      "destination_fields": [
+        "url"
       ]
     }
-  ]
+  ],
+  "capabilities": [
+    {
+      "type": "request_system.v1",
+      "id": "requests",
+      "display_name": "Seerr Requests",
+      "description": "Run movie and series requests with Seerr.",
+      "request_system": {
+        "revision": 1,
+        "uses_requester_email": true,
+        "whole_series_only": true,
+        "supports_rules": true,
+        "import_from_router": "seerr"
+      }
+    }
+  ],
+  "metadata": {
+    "configuration_check": true
+  }
 }

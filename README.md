@@ -1,27 +1,48 @@
-# Silo Requests: Seerr
+# Seerr Requests for Silo
 
-A Silo `request_router.v1` plugin that fulfills content requests by submitting
-them to a [Seerr](https://github.com/seerr-team/seerr) (Overseerr/Jellyseerr-
-compatible) instance. Seerr manages its own Sonarr/Radarr; this plugin is a thin
-adapter.
+This plugin connects Silo to [Seerr](https://github.com/seerr-team/seerr),
+including Jellyseerr and Overseerr-compatible servers. Seerr manages its own
+Radarr and Sonarr servers.
 
-## Connection config
+## Set up Seerr Requests
 
-Each connection carries a Seerr **base URL** + **API key** (host chrome) and one
-plugin setting:
+Update Silo before installing this version. The server must support
+`request_system.v1`. In **Settings > Requests**, choose **Seerr Requests**
+under **Run requests with**.
 
-- **This Seerr handles 4K requests** (`supports_4k`, default off) — enable only
-  if the Seerr instance has a 4K Sonarr/Radarr configured. When off, 2160p
-  requests are not sent to this connection.
+- To copy your existing setup, select **Import existing settings** when
+  confirming the switch. Import supports one enabled Seerr connection and
+  copies its media types, requester settings, server choices and compatible
+  routing rules. If you previously used several Seerr instances, choose one
+  and enter its settings manually.
+- To start from scratch, enter the Seerr address and API key under **Plugin
+  settings**. Choose which media types Seerr accepts and enable 4K only if
+  Seerr has 4K servers. Changing the address requires the API key again.
+- To attribute requests to Seerr users by email, allow Silo to share
+  requester email addresses with the plugin. Import leaves email sharing off
+  until you enable it. Without an email address, the plugin pauses the
+  request. If Seerr cannot match or create the account, **Fail the request if
+  the user can't be mapped** controls whether to stop or use the API key
+  owner.
 
-## API key requirement
+Silo enforces approvals, limits and 4K permissions. Each request is for a movie
+or an entire series in one version. Clients without a version picker use
+Standard. An approved request waits for a matching file in the requester's
+library before showing as available. Cancelling in Silo leaves orders already
+sent to Seerr in place.
 
-The API key (Settings → General in Seerr) **must belong to a Seerr admin /
-auto-approve user**. Silo is the sole approval authority; requests created via
-the API auto-approve and hand off to Seerr's Sonarr/Radarr immediately. A
-non-admin key would leave requests pending in Seerr (visible as `queued` in Silo
-that never advances). `TestConnection` (`GET /api/v1/auth/me`) surfaces an
-invalid key.
+Series requests wait while Silo reports episode metadata gaps. When a
+matching copy is visible in the requester's library, the plugin fulfills a
+pending Standard request without placing a Seerr order. A pending 4K request
+still requires approval.
+
+## API key
+
+Use a key from **Settings > General** in Seerr. The key owner needs permission
+to place requests and approve them automatically. If you map accounts, check
+their approval settings in Seerr as well. The plugin does not change
+permissions on existing Seerr accounts, so check mapped users' 4K permissions
+in Seerr if your Seerr server restricts 4K requests.
 
 ## How requests map
 
@@ -29,8 +50,11 @@ invalid key.
   `is4k:true` (skipped when `supports_4k` is off).
 - `series` → Seerr `mediaType: "tv"` with `seasons: "all"`; movies use
   `mediaType: "movie"`. Media is identified by **TMDB id**.
-- A duplicate (HTTP 409) is treated as already-queued; the plugin recovers the
-  existing Seerr request id so Silo can track it.
+- On a duplicate (HTTP 409), lost response, or response without an id, the
+  plugin tracks an existing Seerr request id only when it matches the full
+  request, including every known regular season for a series. If a series
+  order is partial or unclear, Seerr Requests pauses for an administrator
+  to check it.
 - Each target follows its own tier of the Seerr media: HD reads `status`, 4K
   reads `status4k`. A 4K target keeps downloading after the HD copy is
   available.
@@ -39,8 +63,7 @@ invalid key.
 
 A Seerr with more than one Radarr or Sonarr server sends every request to the
 server it marks as default for that tier, unless the request names another.
-The connection's **Radarr and Sonarr servers** section names one per media type
-and tier:
+In **Plugin settings**, choose a server for each media type and version.
 
 | Field | Requests it routes |
 | --- | --- |
@@ -50,25 +73,16 @@ and tier:
 | `sonarr_4k_server_id` | 4K series |
 
 - Each select lists the servers of its kind and tier that Seerr has. **Seerr
-  default** (the value `default`) keeps Seerr's own choice, as before. On a
-  route, it forces Seerr's own choice for that rule.
+  default** (the value `default`) keeps Seerr's own choice. On a rule, it
+  forces Seerr's own choice for that rule.
 - The plugin sends only `serverId`. Seerr applies the chosen server's own
   quality profile, root folder and tags, and its override rules still run.
-- Silo request routes can override these fields per rule. A rule that matches
-  older movies, say, can send its HD tier to one Radarr server and its 4K tier
-  to another, without a second Seerr. Silo's rule editor shows all four fields
-  on every rule: a Movies rule uses only the Radarr fields and a Series rule
-  only the Sonarr ones, so leave the others on Server default. The labels say
-  which media type each field is for.
-- A server id Seerr does not have, or a 4K server picked for HD (or the
-  reverse), fails that target with a message saying which field is wrong.
-  Seerr would otherwise send the request to its default server without saying
-  so. Saving the connection checks the picks when Seerr responds; an
-  unreachable Seerr does not block saving. Optional server lookups share a
-  ten-second budget and return earlier when the caller's deadline is shorter.
-- The plugin's `TestConnection` RPC also checks the picks. Silo's current web
-  **Test** button loads the server choices instead, so its success message
-  does not confirm that the selected ids are valid or Seerr is reachable.
+- The first matching rule to choose a server for each version wins. **No 4K
+  copy** turns off 4K for matching titles. If no rule sets a version, the
+  plugin uses the connection's settings for it.
+- The plugin checks selected server IDs against Seerr before ordering. A
+  missing server or a server for the wrong version stops the order. Plugin
+  settings also check the connection and active server choices before saving.
 - An existing request is reused only when its stored server id matches an
   explicit selection. A different or unknown destination fails with a message;
   changing a route does not move a request already submitted to Seerr.
@@ -80,9 +94,8 @@ and tier:
 
 ## Download progress
 
-While a request is queued or downloading, the plugin reports how far its
-downloads are: a phase, the bytes left, and the estimated completion time.
-Seerr supplies them on the request's media (`downloadStatus`, or
+Seerr Requests shows download progress when the total size is known.
+Seerr supplies these details on the request's media (`downloadStatus`, or
 `downloadStatus4k` for a 4K request). Its Download Sync job refreshes them from
 the Radarr and Sonarr queues, every minute by default.
 
@@ -93,12 +106,7 @@ the Radarr and Sonarr queues, every minute by default.
   ([seerr-team/seerr#3360](https://github.com/seerr-team/seerr/issues/3360)).
   On a busy queue a download can be missing, so progress is best effort.
 - A season pack counts once, although Sonarr lists it under every episode.
-- While any of a request's downloads has no known size yet, the size and bytes
-  left are reported as 0, so Silo shows no percentage rather than an
-  overstated one.
-- Seerr keeps each download's queue status but not Radarr and Sonarr's import
-  state. A finished download shows as importing even when its import needs
-  attention in Radarr or Sonarr.
+- Progress appears only when every download has a known size.
 
 ## Build / test
 

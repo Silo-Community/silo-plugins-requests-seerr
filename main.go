@@ -1,5 +1,4 @@
-// Command silo-plugins-requests-seerr implements the Silo request_router.v1
-// capability backed by a Seerr (Overseerr/Jellyseerr) instance.
+// Command silo-plugins-requests-seerr runs Silo requests with Seerr.
 package main
 
 import (
@@ -7,7 +6,7 @@ import (
 
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/runtime"
 
-	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/router"
+	"github.com/Silo-Community/silo-plugins-requests-seerr/internal/requests"
 )
 
 var version string
@@ -16,7 +15,13 @@ var version string
 var manifestJSON []byte
 
 func main() {
-	runtime.ServeManifest(manifestJSON, version, runtime.CapabilityServers{
-		RequestRouter: router.New(),
+	system := requests.New(func() requests.Host {
+		if h := runtime.Host(); h != nil {
+			return h.RequestSystem()
+		}
+		return nil
 	})
+	runtime.ServeManifestWithOptions(manifestJSON, version, runtime.CapabilityServers{},
+		runtime.WithRequestSystem(system), runtime.WithRequestRules(system), runtime.WithRequestImport(system),
+		runtime.WithConfigure(system.Configure), runtime.WithConfigurationChecks(requests.Checks{}))
 }
