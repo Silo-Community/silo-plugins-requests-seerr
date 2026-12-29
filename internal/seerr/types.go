@@ -2,10 +2,13 @@ package seerr
 
 // Overseerr Permission bit values (server/lib/permissions.ts).
 const (
-	PermRequest       = 32
-	PermAutoApprove   = 128
-	PermRequest4K     = 1024
-	PermAutoApprove4K = 32768 // AUTO_APPROVE_4K (verified against Overseerr server/lib/permissions.ts)
+	PermAdmin           = 2
+	PermManageRequests  = 16
+	PermRequestAdvanced = 8192
+	PermRequest         = 32
+	PermAutoApprove     = 128
+	PermRequest4K       = 1024
+	PermAutoApprove4K   = 32768 // AUTO_APPROVE_4K (verified against Overseerr server/lib/permissions.ts)
 )
 
 // CreateRequestBody is the POST /api/v1/request body. UserID is set when

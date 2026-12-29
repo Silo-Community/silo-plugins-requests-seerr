@@ -85,7 +85,7 @@
                 "label": "Auto-approve requests",
                 "control": "ADMIN_FORM_CONTROL_SWITCH",
                 "default_value": true,
-                "description": "Mapped users' requests are auto-approved. Off: they land in Seerr's per-user approval queue.",
+                "description": "On: submit as admin and attribute to the mapped user. Off: submit with the mapped user's Seerr permissions and quotas; users without auto-approve permissions await approval in Seerr. Mapping failure cannot fall back to admin.",
                 "show_when": [
                   {
                     "field": "requester_mode",
@@ -100,7 +100,7 @@
                 "label": "Fail the request if the user can't be mapped",
                 "control": "ADMIN_FORM_CONTROL_SWITCH",
                 "default_value": false,
-                "description": "On: a request whose Silo user can't be matched/created on Seerr fails instead of being submitted under the admin.",
+                "description": "On: a request whose Silo user can't be matched/created on Seerr fails instead of being submitted under the admin. Always enforced when auto-approve is off.",
                 "show_when": [
                   {
                     "field": "requester_mode",

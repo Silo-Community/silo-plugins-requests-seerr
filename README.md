@@ -8,7 +8,7 @@ adapter.
 ## Connection config
 
 Each connection carries a Seerr **base URL** + **API key** (host chrome) and one
-plugin setting:
+plugin settings:
 
 - **This Seerr handles 4K requests** (`supports_4k`, default off) — enable only
   if the Seerr instance has a 4K Sonarr/Radarr configured. When off, 2160p
@@ -16,12 +16,32 @@ plugin setting:
 
 ## API key requirement
 
-The API key (Settings → General in Seerr) **must belong to a Seerr admin /
-auto-approve user**. Silo is the sole approval authority; requests created via
-the API auto-approve and hand off to Seerr's Sonarr/Radarr immediately. A
-non-admin key would leave requests pending in Seerr (visible as `queued` in Silo
-that never advances). `TestConnection` (`GET /api/v1/auth/me`) surfaces an
-invalid key.
+Use the Seerr API key from Settings → General. The plugin uses administrator
+access for user mapping, server lookups and status polling. `TestConnection`
+validates it through `GET /api/v1/auth/me`.
+
+- **Admin user** keeps the existing Silo-controlled approval workflow.
+- **Map to Silo users**, with **Auto-approve requests** on, submits as the admin
+  and attributes requests to the matching email's Seerr user.
+- With **Auto-approve requests** off, submission uses `X-API-User` and omits
+  the body `userId`, so Seerr applies the mapped user's permissions and quotas.
+  Ordinary users' requests remain pending; existing Seerr admin, manage-request
+  or auto-approve permissions can still approve them. Existing permissions are
+  never removed. Newly created users receive request permissions without
+  auto-approve.
+- Mapping failure always fails submission when auto-approve is off, even if
+  **Fail the request if the user can't be mapped** is off. Falling back to the
+  admin would bypass Seerr approval.
+- Explicit Radarr/Sonarr selection in this mode requires the mapped user to
+  have Seerr's advanced-request permission (or admin/manage-request permission).
+  Otherwise the target fails instead of silently using Seerr's default server.
+
+To approve in Seerr, enable automatic approval for the appropriate Silo users
+or groups, choose mapped mode with auto-approve off, and ensure those Seerr users
+do not have auto-approve or manage-request permissions. Silo still releases the
+request to the plugin first; pending Seerr requests appear as `queued` in Silo.
+After Seerr approval, status polling follows download and completion. Declined
+or deleted Seerr requests become `failed` in Silo.
 
 ## How requests map
 
